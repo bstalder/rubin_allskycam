@@ -28,7 +28,7 @@ Outputs:
                                   offset by 15 px, V>6 alt>20: the chance-match rate of this frame's detection density)
 Usage: deep_match.py [day_obs ...] [--workers 48 --force]   (no nights: every night with frames/)
 """
-import os, glob, argparse, warnings, time
+import os, sys, glob, argparse, warnings, time
 import numpy as np, pandas as pd, h5py
 from concurrent.futures import ProcessPoolExecutor
 from allsky_paths import ALLSKY_OUT
@@ -239,12 +239,16 @@ if __name__ == "__main__":
         for f in glob.glob(str(OUT / "frames" / "*.parquet"))
     )
     t0 = time.time()
+    bad = []
     with ProcessPoolExecutor(a.workers, initializer=_init) as ex:
         for i, (d, n) in enumerate(
             ex.map(one, [(d, a.force) for d in nights], chunksize=1)
         ):
             if n == -1:
-                print("skip (locked)", d, flush=True)
+                print("skip (locked or read error)", d, flush=True)
+                bad.append(d)
             if i % 100 == 0:
                 print(i, d, n, f"{time.time()-t0:.0f}s", flush=True)
     print("done", len(nights), f"{time.time()-t0:.0f}s")
+    if bad and os.environ.get("ALLSKY_STRICT") == "1":  # set by daily_catchup.sbatch
+        sys.exit(f"{len(bad)} nights unreadable or locked ({bad[:5]}...)")

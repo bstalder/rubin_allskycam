@@ -11,8 +11,10 @@ The directory date is the *local* date at the start of the night's sequence (seq
 12:00 UTC on that date); frames run to ~12:00 UTC the next day, so dir date == Rubin day_obs.
 Output: $ALLSKY_OUT/index/frame_index.parquet with one row per frame (see allsky_paths.py):
   day_obs, seq, src, cr2_uri, jpg_uri, cr2_bytes.  EXIF times are added later by the reducer (needs the file).
+The static disk archive is scanned once into index/frame_index_disk.parquet and reused (--rescan-disk to scan again);
+the LFA is listed in full on every run.
 """
-import os, re, glob, pathlib, collections
+import os, re, sys, glob, pathlib, collections
 import pandas as pd
 from allsky_paths import (
     ALLSKY_OUT,
@@ -41,22 +43,31 @@ def add(day_obs, seq, ext, uri, size, src):
         r["cr2_bytes"] = size
 
 
-# --- disk archive
-for d in sorted(glob.glob(f"{DISK}/ut2*")):
-    for f in os.scandir(d):
-        m = PAT.match(f.name)
-        if not m:
-            continue
-        yy, mm, dd, seq, ext = m.groups()
-        add(
-            int(f"20{yy}{mm}{dd}"),
-            int(seq),
-            ext.lower(),
-            f.path,
-            f.stat().st_size if ext.lower() == "cr2" else None,
-            "disk",
-        )
-print("disk frames:", sum(1 for r in rows.values() if r["src"] == "disk"))
+# --- disk archive. It is static (it ends 2024-02-26), and walking ~1.1 M files took 4 to >10 min on a slow-metadata
+# day, so the scan is cached in index/frame_index_disk.parquet; pass --rescan-disk to scan it again.
+DISK_CACHE = OUT / "frame_index_disk.parquet"
+DISK_COLS = ["day_obs", "seq", "src", "cr2_uri", "jpg_uri", "cr2_bytes"]
+if DISK_CACHE.exists() and "--rescan-disk" not in sys.argv:
+    for r in pd.read_parquet(DISK_CACHE).to_dict("records"):
+        rows[(r["day_obs"], r["seq"])] = {k: v for k, v in r.items() if not pd.isna(v)}
+    print("disk frames (cached; --rescan-disk to rescan):", len(rows))
+else:
+    for d in sorted(glob.glob(f"{DISK}/ut2*")):
+        for f in os.scandir(d):
+            m = PAT.match(f.name)
+            if not m:
+                continue
+            yy, mm, dd, seq, ext = m.groups()
+            add(
+                int(f"20{yy}{mm}{dd}"),
+                int(seq),
+                ext.lower(),
+                f.path,
+                f.stat().st_size if ext.lower() == "cr2" else None,
+                "disk",
+            )
+    pd.DataFrame(list(rows.values())).reindex(columns=DISK_COLS).to_parquet(DISK_CACHE)
+    print("disk frames:", sum(1 for r in rows.values() if r["src"] == "disk"))
 
 # --- LFA
 c = s3_client()
@@ -87,7 +98,8 @@ for page in c.get_paginator("list_objects_v2").paginate(
         n += 1
 print("lfa objects indexed:", n)
 
-df = pd.DataFrame(rows.values()).sort_values(["day_obs", "seq"]).reset_index(drop=True)
+COLS = ["day_obs", "seq", "src", "cr2_uri", "cr2_bytes", "jpg_uri", "lfa_cr2_uri", "lfa_jpg_uri"]
+df = pd.DataFrame(rows.values()).reindex(columns=COLS).sort_values(["day_obs", "seq"]).reset_index(drop=True)
 df["has_cr2"] = df.cr2_uri.notna()
 df["has_jpg"] = df.jpg_uri.notna()
 df.to_parquet(OUT / "frame_index.parquet")

@@ -34,6 +34,8 @@ Contact: Brian Stalder.
 | `regate_frames.py`, `build_completeness.py`, `cloud_metric.py`, `build_index_tables.py` | standard cloud index | yes |
 | `deep_match.py`, `build_completeness_deep.py`, `cloud_metric_deep.py`, `build_deep_tables.py` | deep cloud index | yes |
 | `finalize_rerun.sh`, `finalize_deep.sh`, `follow_night.sh`, `run_nights.sbatch` | drivers (manual, USDF Slurm) | replace with DM orchestration |
+| `daily_catchup.sbatch` | daily catch-up as a self-resubmitting Slurm job (index → reduce new nights → finalize → health), 13:30 UTC | interim for issue 1 |
+| `daily_health.py` | one line per new night in `logs/daily_summary.tsv`: unit, astrometry, plate scale, centre, zenith FWHM, noise, body temperature, cloud fractions, with flags | yes (issue 9) |
 | `focus_check.py` | star FWHM in raw cutouts: detects refocus / defocus | yes (issue 3) |
 | `build_nightly.py` | per-night join with ROSP-11 caches (Scheduler, EFD, almanac, nowcast, downtime attribution); writes `allsky_cloud_frames.parquet` for the downtime notebook | analysis side, decide (issue 6) |
 | `build_dream_dense.py`, `sample_dream.py` | DREAM cloud maps from the LFA, joined to allskycam and LSSTCam | analysis side, decide (issue 6) |
@@ -58,7 +60,30 @@ All site paths are in `allsky_paths.py`, and each can be overridden by environme
 
 Dependencies (`pyproject.toml`): numpy, pandas, pyarrow, scipy, astropy, photutils, healpy, h5py, **rawpy** (CR2 decoding, LibRaw), **exifread**, boto3, opencv-python-headless; optionally matplotlib for the viz scripts. All are in `lsst-scipipe-13.0.0`.
 
-## Running (today, by hand at USDF)
+## Running at USDF
+
+### Daily, automatic (since 2026-11-30)
+
+USDF user accounts have no cron (`crontab`: "not allowed") and no `scrontab` ("disabled on this cluster"), so `daily_catchup.sbatch` keeps itself going: each run first queues the next one for 13:30 UTC (`DAILY_AT`), after the night's frames are in the LFA, then
+
+1. refreshes the frame index and the unit history,
+2. reduces every completed night that is archived but not yet reduced (the night in progress, day_obs = UTC date 12 h ago, is never touched) and re-reduces nights of the last 7 days whose archived frame count grew,
+3. runs `finalize_rerun.sh` + `finalize_deep.sh` on every reduced night not yet in `index/nights_finalized.txt`, with a page-cache prefetch of their inputs in the background (cold weka reads made the serial `build_completeness.py` ~10 s/night on 2026-11-17),
+4. writes `daily_health.py`'s line per new night to `logs/daily_summary.tsv` and its flags to the job log.
+
+It holds `$ALLSKY_OUT/.daily.lock`, so overlapping runs exit. It sets `ALLSKY_STRICT=1`: a night that cannot be read fails the step instead of being skipped (on 2026-11-30 weka returned `Remote I/O error` for ~20 min; the completeness build crashed and `cloud_metric.py` would have skipped 1,370 of 1,732 nights), and a failed finalize step is retried once after 15 min (`RETRY_WAIT`). Every python step in the finalize scripts now has its exit status checked; before, the `| grep | tail` pipelines hid a crash from `set -e`. The finalize scripts build the full cloud-index recompute into `cloud.new/` etc. and swap it in at the end, so `cloud/`, `cloud_pix/`, `deep_cloud/` and `deep_cloud_pix/` are never partial (the index tables are rewritten in place, in seconds). `rerun_notebooks.sh` and `build_dream_dense.py` are not run. A refocus or zoom reset without a swap still needs a person (issue 3); `daily_health.py` flags FOCUS / PLATE / CENTRE / UNIT changes.
+
+```bash
+export ALLSKY_OUT=/sdf/data/rubin/user/stalder/allsky SYSTEM_PERFORMANCE_DATA_DIR=/sdf/data/rubin/user/stalder/system_performance_data
+cd rubin_allskycam
+DAILY_DRYRUN=1 ./daily_catchup.sbatch      # what it would do (refreshes the frame index only)
+mkdir -p $ALLSKY_OUT/logs/daily && sbatch --output=$ALLSKY_OUT/logs/daily/%j.log daily_catchup.sbatch   # start the chain
+squeue -u $USER -n allsky-daily            # running / next queued (start time is local, PST = UTC-8)
+column -t $ALLSKY_OUT/logs/daily_summary.tsv | tail
+touch $ALLSKY_OUT/STOP_DAILY               # stop: the next run exits without queueing another (or scancel -n allsky-daily)
+```
+
+### By hand
 
 ```bash
 export ALLSKY_OUT=/sdf/data/rubin/user/stalder/allsky
@@ -67,11 +92,11 @@ PY=/sdf/group/rubin/sw/conda/envs/lsst-scipipe-13.0.0/bin/python3
 cd rubin_allskycam
 
 # catch up nights NIGHT1 NIGHT2 ...
-$PY -E build_frame_index.py                         # ~2 min, lists both archives
+$PY -E build_frame_index.py                         # ~4 min: lists the LFA; the static disk archive is cached (--rescan-disk)
 $PY -E build_unit_history.py 32                     # ~2 min, camera body/lens per night
 $PY -E allsky_reduce.py NIGHT1 NIGHT2 --workers 48  # ~1.5 min/night; add --force to redo a night
 echo NIGHT1 NIGHT2 | tr ' ' '\n' > $ALLSKY_OUT/index/nights_catchup_YYYYMMDD.txt
-PYTHON=$PY ./finalize_rerun.sh $ALLSKY_OUT/index/nights_catchup_YYYYMMDD.txt   # ~25 min, every night
+PYTHON=$PY ./finalize_rerun.sh $ALLSKY_OUT/index/nights_catchup_YYYYMMDD.txt   # ~12-25 min, every night (prefetch first if weka is cold)
 PYTHON=$PY ./finalize_deep.sh  $ALLSKY_OUT/index/nights_catchup_YYYYMMDD.txt   # ~25 min, every night
 
 # or follow tonight, re-reducing hourly and finalizing at the end
@@ -90,7 +115,7 @@ Inputs that must exist under `ALLSKY_OUT` before a first run (copy from the USDF
 
 ## Issues to be decided for the handover
 
-1. **Where it runs and who triggers it.** Today a person runs the driver scripts, or `follow_night.sh` under `nohup` on an interactive node; there is no cron at USDF for this account. Options: a scheduled job at USDF (Slurm cron, or a Kubernetes CronJob in DM's environment) running *index → reduce last night → finalize* each morning; or a Prompt-Processing-style trigger on new LFA objects. **DM to decide.** Each frame is independent, so the reduction maps well onto a per-night batch job.
+1. **Where it runs and who triggers it.** Since 2026-11-30 `daily_catchup.sbatch` runs it each day at 13:30 UTC as a self-resubmitting Slurm job under `rubin:commissioning` (USDF user accounts have neither cron nor scrontab); before that a person ran the drivers. This is an interim on a personal account. Options: a scheduled job at USDF (Slurm cron, or a Kubernetes CronJob in DM's environment) running *index → reduce last night → finalize* each morning; or a Prompt-Processing-style trigger on new LFA objects. **DM to decide.** Each frame is independent, so the reduction maps well onto a per-night batch job.
 
 2. **Product storage, format and ownership.** Products are parquet / HDF5 / JSON files under one user directory (278 GB; about 170 MB/night standard + 22 MB/night deep, about 70 GB/year). Decide: a DM-owned location; whether products stay files or go into the Butler, ConsDB or the EFD (the per-frame cloud index and the nightly summary are natural ConsDB/EFD tables); retention for the large intermediates (`catalogs/` 93 GB, `maps/` 86 GB, `matches/` 58 GB, `deep_matches/` 37 GB), which can be regenerated from the CR2s; and whether the 2021–26 record is migrated or re-reduced (re-reduction is about 1,700 nights × 1.5 min of 48-core time). The USDF copy can stay as the reference for validating DM's first runs.
 
@@ -106,7 +131,7 @@ Inputs that must exist under `ALLSKY_OUT` before a first run (copy from the USDF
 
 8. **Packaging and tests.** The scripts are flat modules run from the repository root; there are no unit tests. Suggested: turn them into a package (`rubin_allskycam/`) with command-line entry points; add a regression test that reduces a few fixed frames (clear, moonlit, cloudy, swap night) and compares against stored outputs; and add a test of `allsky_units.stint_keys`. Decide whether this lives in the Science Pipelines stack (EUPS, `lsst-scipipe`) or as a standalone pip-installable package. The dependencies `rawpy` (LibRaw) and `exifread` are not in the DM stack baseline everywhere.
 
-9. **Monitoring and quality gates.** The manual checks today are: astrometry success and rms per night (`frames.ast_mode`, `ast_rms_px`; the ROSP-11 notebook gates nights with median rms > 1.4 px); a clear-sky index floor near 0 on clear nights (a flat 0.1–0.6 floor was the v1/v3 failure mode); plate-scale creep (`astrometry_p[:, 5]`); and star FWHM after any visit. These should become alerts. A night with no solved frames (overcast) is normal. A night where clear frames fail is not.
+9. **Monitoring and quality gates.** The manual checks today are: astrometry success and rms per night (`frames.ast_mode`, `ast_rms_px`; the ROSP-11 notebook gates nights with median rms > 1.4 px); a clear-sky index floor near 0 on clear nights (a flat 0.1–0.6 floor was the v1/v3 failure mode); plate-scale creep (`astrometry_p[:, 5]`); and star FWHM after any visit. These should become alerts. A night with no solved frames (overcast) is normal. A night where clear frames fail is not. `daily_health.py` now computes most of these per night (flags UNIT, PLATE, CENTRE, FOCUS, ASTROM, NOFRAMES in `logs/daily_summary.tsv`), but nothing sends them anywhere except the Slurm job log and a FAIL mail.
 
 10. **Repository home and name.** This repository is currently `bstalder/rubin_allskycam` (personal). Decide the GitHub org (lsst, lsst-dm or lsst-sitcom) and name before DM forks it; licence and copyright are carried over from rubin_notebooks (GPL-3.0 / BSD-3-Clause dual licence).
 

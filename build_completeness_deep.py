@@ -10,7 +10,7 @@ reference and the deep index would read them as clear. Ranking within sky quarti
 reference (faint-star completeness falls with sky brightness, so a global top-35 % would be nearly all moonless).
 Output: calib/clear_sky_completeness_deep.parquet (key, Vlo..sky_hi, n_det, n, p_det).
 """
-import glob, os, time, warnings, numpy as np, pandas as pd, h5py, healpy as hp
+import glob, os, sys, time, warnings, numpy as np, pandas as pd, h5py, healpy as hp
 from concurrent.futures import ProcessPoolExecutor
 from allsky_paths import ALLSKY_OUT
 from allsky_units import optics, stint_keys
@@ -81,8 +81,10 @@ def night_counts(args):
         )
         with h5py.File(OUT / "maps" / f"{d}.h5") as h:
             seqs, sky = h["seq"][:], h["sky"][:]
-    except (BlockingIOError, OSError, FileNotFoundError):
+    except FileNotFoundError:
         return d, None
+    except (BlockingIOError, OSError):
+        return d, "error"
     allseq = np.unique(np.concatenate([s for _, s in targets]))
     m = m[m.seq.isin(allseq)]
     pos = {s: i for i, s in enumerate(seqs)}
@@ -155,12 +157,16 @@ if __name__ == "__main__":
             jobs.setdefault(int(d), []).append((KI[key], g.seq.values))
     n_all = np.zeros((len(KEYS), NV * NA * NS))
     n_det = np.zeros_like(n_all)
+    # ALLSKY_STRICT=1 (daily_catchup.sbatch): a night that cannot be read (e.g. weka 'Remote I/O error') fails the step instead of being skipped
+    errors = []
     with ProcessPoolExecutor(48) as ex:
         for j, (d, res) in enumerate(
             ex.map(night_counts, sorted(jobs.items()), chunksize=2)
         ):
-            if res is None:
-                print("skip (locked/missing)", d, flush=True)
+            if res is None or res == "error":
+                print("skip (missing)" if res is None else "skip (locked or read error)", d, flush=True)
+                if res == "error":
+                    errors.append(d)
                 continue
             for ki, n, k in res:
                 n_all[ki] += n
@@ -187,6 +193,8 @@ if __name__ == "__main__":
             )
     tab = pd.DataFrame(rows)
     tab["p_det"] = tab.n_det / tab.n
+    if errors and os.environ.get("ALLSKY_STRICT") == "1":
+        sys.exit(f"{len(errors)} nights unreadable ({errors[:5]}...): deep model NOT written")
     tab.to_parquet(OUT / "calib" / "clear_sky_completeness_deep.parquet")
     print("saved", tab.shape, "samples", int(tab.n.sum()), f"{time.time()-t0:.0f}s")
     print(

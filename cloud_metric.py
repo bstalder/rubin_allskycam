@@ -17,8 +17,13 @@ from allsky_units import PROXY, optics, stint_keys
 
 warnings.filterwarnings("ignore")
 OUT = ALLSKY_OUT
-(OUT / "cloud").mkdir(exist_ok=True)
-(OUT / "cloud_pix").mkdir(exist_ok=True)
+# Output directories. finalize_*.sh set ALLSKY_STAGE=.new so the full recompute is built into cloud.new/ + cloud_pix.new/
+# and swapped in when complete: readers never see a half-empty cloud/.
+STAGE = os.environ.get("ALLSKY_STAGE", "")
+CLOUD_DIR = OUT / f"cloud{STAGE}"
+CLOUD_PIX_DIR = OUT / f"cloud_pix{STAGE}"
+CLOUD_DIR.mkdir(exist_ok=True)
+CLOUD_PIX_DIR.mkdir(exist_ok=True)
 TAB = pd.read_parquet(
     OUT / "calib" / "clear_sky_completeness_v2.parquet"
 )  # per month, with lens-epoch fallback (build_completeness.py)
@@ -130,7 +135,7 @@ def angsep(alt, az, a0, z0):
 
 
 def one(day_obs):
-    dst = OUT / "cloud" / f"{day_obs}.parquet"
+    dst = CLOUD_DIR / f"{day_obs}.parquet"
     if dst.exists():
         return day_obs, 0
     try:
@@ -243,7 +248,7 @@ def _one(day_obs, dst):
     out["model_key"] = out.index.map(key_of_seq)
     out.reset_index().to_parquet(dst)
     np.savez_compressed(
-        OUT / "cloud_pix" / f"{day_obs}.npz", seq=out.index.values, cloud_idx_pix8=cp
+        CLOUD_PIX_DIR / f"{day_obs}.npz", seq=out.index.values, cloud_idx_pix8=cp
     )
     return day_obs, len(out)
 
@@ -255,8 +260,13 @@ if __name__ == "__main__":
     )
     if len(sys.argv) > 1:
         nights = [int(x) for x in sys.argv[1:]]
+    bad = []
     with ProcessPoolExecutor(32) as ex:
         for i, (d, n) in enumerate(ex.map(one, nights, chunksize=4)):
+            if n == -1:
+                bad.append(d)
             if i % 200 == 0:
                 print(i, d, n, flush=True)
-    print("done", len(nights))
+    print("done", len(nights), f"({len(bad)} skipped: locked or read error)" if bad else "")
+    if bad and os.environ.get("ALLSKY_STRICT") == "1":  # set by daily_catchup.sbatch
+        sys.exit(f"{len(bad)} nights unreadable or locked ({bad[:5]}...)")
