@@ -164,7 +164,11 @@ if __name__ == "__main__":
             ex.map(night_counts, sorted(jobs.items()), chunksize=2)
         ):
             if res is None or res == "error":
-                print("skip (missing)" if res is None else "skip (locked or read error)", d, flush=True)
+                print(
+                    "skip (missing)" if res is None else "skip (locked or read error)",
+                    d,
+                    flush=True,
+                )
                 if res == "error":
                     errors.append(d)
                 continue
@@ -194,7 +198,9 @@ if __name__ == "__main__":
     tab = pd.DataFrame(rows)
     tab["p_det"] = tab.n_det / tab.n
     if errors and os.environ.get("ALLSKY_STRICT") == "1":
-        sys.exit(f"{len(errors)} nights unreadable ({errors[:5]}...): deep model NOT written")
+        sys.exit(
+            f"{len(errors)} nights unreadable ({errors[:5]}...): deep model NOT written"
+        )
     tab.to_parquet(OUT / "calib" / "clear_sky_completeness_deep.parquet")
     print("saved", tab.shape, "samples", int(tab.n.sum()), f"{time.time()-t0:.0f}s")
     print(

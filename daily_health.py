@@ -41,7 +41,12 @@ def unit_of(day, un):
 def fwhm_zenith(day):
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "f.parquet")
-        p = subprocess.run([PY, "-E", os.path.join(HERE, "focus_check.py"), out, f"{day}:best8"], capture_output=True, text=True, cwd=HERE)
+        p = subprocess.run(
+            [PY, "-E", os.path.join(HERE, "focus_check.py"), out, f"{day}:best8"],
+            capture_output=True,
+            text=True,
+            cwd=HERE,
+        )
         if p.returncode or not os.path.exists(out):
             return np.nan
         f = pd.read_parquet(out)
@@ -57,8 +62,12 @@ def cam_temp(fr, n=6):
     for uri in fr.uri.iloc[np.linspace(0, len(fr) - 1, min(n, len(fr))).astype(int)]:
         try:
             key = uri.split(f"{LFA_BUCKET}/", 1)[1]
-            b = s3.get_object(Bucket=LFA_BUCKET, Key=key, Range="bytes=0-262143")["Body"].read()
-            t = exifread.process_file(io.BytesIO(b), details=True).get("MakerNote CameraTemperature")
+            b = s3.get_object(Bucket=LFA_BUCKET, Key=key, Range="bytes=0-262143")[
+                "Body"
+            ].read()
+            t = exifread.process_file(io.BytesIO(b), details=True).get(
+                "MakerNote CameraTemperature"
+            )
             vals.append(float(str(t).split()[0]))
         except Exception:
             pass
@@ -85,17 +94,29 @@ def night_row(day, un):
     js = OUT / "calib" / "astrometry" / f"{day}.json"
     if js.exists():
         j = json.load(open(js))
-        row |= {"f_px": round(j["f_px_per_rad"], 1), "tilt_deg": round(j["optical_axis_tilt_deg"], 2), "cx": round(j["cx"], 1), "cy": round(j["cy"], 1)}
+        row |= {
+            "f_px": round(j["f_px_per_rad"], 1),
+            "tilt_deg": round(j["optical_axis_tilt_deg"], 2),
+            "cx": round(j["cx"], 1),
+            "cy": round(j["cy"], 1),
+        }
     cp, dp = OUT / "cloud" / f"{day}.parquet", OUT / "deep_cloud" / f"{day}.parquet"
     if cp.exists():
         c = pd.read_parquet(cp, columns=["seq", "cloud_idx", "sun_alt"])
         c = c[c.sun_alt < -18]
-        row |= {"idx_gt03": round((c.cloud_idx > 0.3).mean(), 3), "idx_gt05": round((c.cloud_idx > 0.5).mean(), 3)}
+        row |= {
+            "idx_gt03": round((c.cloud_idx > 0.3).mean(), 3),
+            "idx_gt05": round((c.cloud_idx > 0.5).mean(), 3),
+        }
         if dp.exists():
             d = c.merge(pd.read_parquet(dp, columns=["seq", "ext_deep"]), on="seq")
             clr = d[d.cloud_idx < 0.05]
-            row["ext_deep_clear"] = round(clr.ext_deep.median(), 3) if len(clr) > 20 else np.nan
-    row["fwhm_zen_px"] = round(fwhm_zenith(day), 2) if (starry & ok).sum() >= 8 else np.nan
+            row["ext_deep_clear"] = (
+                round(clr.ext_deep.median(), 3) if len(clr) > 20 else np.nan
+            )
+    row["fwhm_zen_px"] = (
+        round(fwhm_zenith(day), 2) if (starry & ok).sum() >= 8 else np.nan
+    )
     row["t_cam_c"] = cam_temp(dk) if len(dk) else np.nan
     return row, swapped
 
@@ -113,8 +134,14 @@ def main(days):
     un = pd.read_parquet(OUT / "index" / "unit_nights.parquet")
     hist = pd.read_csv(TSV, sep="\t") if TSV.exists() else pd.DataFrame()
     prev = hist.sort_values("day_obs").iloc[-1].to_dict() if len(hist) else {}
-    if not prev:  # first run: a reference row for the night before the first requested night
-        earlier = sorted(int(p.stem) for p in (OUT / "frames").glob("*.parquet") if int(p.stem) < min(days))
+    if (
+        not prev
+    ):  # first run: a reference row for the night before the first requested night
+        earlier = sorted(
+            int(p.stem)
+            for p in (OUT / "frames").glob("*.parquet")
+            if int(p.stem) < min(days)
+        )
         if earlier:
             prev, _ = night_row(earlier[-1], un)
             prev["flags"] = "reference"
@@ -123,18 +150,39 @@ def main(days):
     for day in sorted(days):
         row, swapped = night_row(day, un)
         flags = [] if not row.get("flags") else [row["flags"]]
-        if swapped or (prev.get("unit") not in (None, "?") and row["unit"] != prev.get("unit")):
+        if swapped or (
+            prev.get("unit") not in (None, "?") and row["unit"] != prev.get("unit")
+        ):
             flags.append("UNIT")
         if row.get("n_dark", 0) < 300:
             flags.append("NOFRAMES")
         if np.isfinite(row.get("starry_failed", np.nan)) and row["starry_failed"] > 0.1:
             flags.append("ASTROM")
         ref = lambda k: last_value(hist.to_dict("records") + rows, k)
-        if np.isfinite(row.get("f_px", np.nan)) and np.isfinite(ref("f_px")) and abs(row["f_px"] / ref("f_px") - 1) > 0.01:
+        if (
+            np.isfinite(row.get("f_px", np.nan))
+            and np.isfinite(ref("f_px"))
+            and abs(row["f_px"] / ref("f_px") - 1) > 0.01
+        ):
             flags.append("PLATE")
-        if all(np.isfinite(v) for v in (row.get("cx", np.nan), row.get("cy", np.nan), ref("cx"), ref("cy"))) and np.hypot(row["cx"] - ref("cx"), row["cy"] - ref("cy")) > 3:
+        if (
+            all(
+                np.isfinite(v)
+                for v in (
+                    row.get("cx", np.nan),
+                    row.get("cy", np.nan),
+                    ref("cx"),
+                    ref("cy"),
+                )
+            )
+            and np.hypot(row["cx"] - ref("cx"), row["cy"] - ref("cy")) > 3
+        ):
             flags.append("CENTRE")
-        if np.isfinite(row.get("fwhm_zen_px", np.nan)) and np.isfinite(ref("fwhm_zen_px")) and abs(row["fwhm_zen_px"] - ref("fwhm_zen_px")) > 0.25:
+        if (
+            np.isfinite(row.get("fwhm_zen_px", np.nan))
+            and np.isfinite(ref("fwhm_zen_px"))
+            and abs(row["fwhm_zen_px"] - ref("fwhm_zen_px")) > 0.25
+        ):
             flags.append("FOCUS")
         row["flags"] = ",".join(dict.fromkeys(flags))
         rows.append(row)
@@ -147,7 +195,14 @@ def main(days):
     pd.set_option("display.width", 250)
     print(new.to_string(index=False))
     flagged = new[new["flags"].fillna("").str.len() > 0]
-    print(f"health: {len(new)} nights, {len(flagged)} flagged" + (": " + "; ".join(f"{r.day_obs} {r.flags}" for r in flagged.itertuples()) if len(flagged) else ""))
+    print(
+        f"health: {len(new)} nights, {len(flagged)} flagged"
+        + (
+            ": " + "; ".join(f"{r.day_obs} {r.flags}" for r in flagged.itertuples())
+            if len(flagged)
+            else ""
+        )
+    )
 
 
 if __name__ == "__main__":

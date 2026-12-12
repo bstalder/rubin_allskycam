@@ -265,6 +265,10 @@ if __name__ == "__main__":
                 bad.append(d)
             if i % 200 == 0:
                 print(i, d, n, flush=True)
-    print("done", len(nights), f"({len(bad)} skipped: locked or read error)" if bad else "")
+    print(
+        "done",
+        len(nights),
+        f"({len(bad)} skipped: locked or read error)" if bad else "",
+    )
     if bad and os.environ.get("ALLSKY_STRICT") == "1":  # set by daily_catchup.sbatch
         sys.exit(f"{len(bad)} nights unreadable or locked ({bad[:5]}...)")
