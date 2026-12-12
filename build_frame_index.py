@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Index every all-sky camera frame (Canon 5D Mk IV + 8-15 mm fisheye, Cerro Pachón) across both archives.
+"""Index every all-sky camera frame (Canon 5D Mk IV, then R6 Mark III from 2026-12-12; 8-15 mm fisheye, Cerro Pachón)
+across both archives.
 
 Sources
   disk : $ALLSKY_DISK_ARCHIVE/utYYMMDD/ascYYMMDDNNNN.{cr2,jpg}                       2021-07-10 .. 2024-02-26
-  lfa  : s3://$ALLSKY_LFA_BUCKET/$ALLSKY_LFA_PREFIX/YYYY/MM/DD/ascYYMMDDNNNN.{cr2,jpg}  2024-02-06 .. present
+  lfa  : s3://$ALLSKY_LFA_BUCKET/$ALLSKY_LFA_PREFIX/YYYY/MM/DD/ascYYMMDDNNNN.{cr2,cr3,jpg}  2024-02-06 .. present
+         (.cr3 from the R6 Mark III, 2026-12-12 seq 115 on)
          (defaults and S3 access in allsky_paths.py: USDF /sdf/data/rubin/offline/allsky/storage and
           s3://rubinobs-lfa-cp/AllSkyCamera/ via https://s3dfrgw.slac.stanford.edu/, profile "lfa")
 
@@ -11,9 +13,11 @@ The directory date is the *local* date at the start of the night's sequence (seq
 12:00 UTC on that date); frames run to ~12:00 UTC the next day, so dir date == Rubin day_obs.
 Output: $ALLSKY_OUT/index/frame_index.parquet with one row per frame (see allsky_paths.py):
   day_obs, seq, src, cr2_uri, jpg_uri, cr2_bytes.  EXIF times are added later by the reducer (needs the file).
+  cr2_uri / cr2_bytes / has_cr2 mean the RAW frame, CR2 or CR3 (names kept so existing tables and readers still work).
 The static disk archive is scanned once into index/frame_index_disk.parquet and reused (--rescan-disk to scan again);
 the LFA is listed in full on every run.
 """
+
 import os, re, sys, glob, pathlib, collections
 import pandas as pd
 from allsky_paths import (
@@ -27,7 +31,7 @@ from allsky_paths import (
 OUT = ALLSKY_OUT / "index"
 OUT.mkdir(parents=True, exist_ok=True)
 DISK = ALLSKY_DISK_ARCHIVE
-PAT = re.compile(r"asc(\d{2})(\d{2})(\d{2})(\d{4})\.(cr2|jpg)$", re.I)
+PAT = re.compile(r"asc(\d{2})(\d{2})(\d{2})(\d{4})\.(cr2|cr3|jpg)$", re.I)
 
 rows = collections.defaultdict(dict)
 
@@ -38,6 +42,7 @@ def add(day_obs, seq, ext, uri, size, src):
     r["day_obs"] = day_obs
     r["seq"] = seq
     r.setdefault("src", src)
+    ext = "cr2" if ext == "cr3" else ext  # the raw-frame slot holds CR2 or CR3
     r[f"{ext}_uri"] = uri
     if ext == "cr2":
         r["cr2_bytes"] = size
@@ -85,21 +90,37 @@ for page in c.get_paginator("list_objects_v2").paginate(
         if (
             k in rows and rows[k]["src"] == "disk"
         ):  # Feb 2024 overlap: prefer disk copy, record LFA too
-            rows[k][f"lfa_{ext.lower()}_uri"] = f"s3://{LFA_BUCKET}/" + o["Key"]
+            rows[k][f"lfa_{'cr2' if ext.lower() == 'cr3' else ext.lower()}_uri"] = (
+                f"s3://{LFA_BUCKET}/" + o["Key"]
+            )
             continue
         add(
             day_obs,
             int(seq),
             ext.lower(),
             f"s3://{LFA_BUCKET}/" + o["Key"],
-            o["Size"] if ext.lower() == "cr2" else None,
+            o["Size"] if ext.lower() in ("cr2", "cr3") else None,
             "lfa",
         )
         n += 1
 print("lfa objects indexed:", n)
 
-COLS = ["day_obs", "seq", "src", "cr2_uri", "cr2_bytes", "jpg_uri", "lfa_cr2_uri", "lfa_jpg_uri"]
-df = pd.DataFrame(rows.values()).reindex(columns=COLS).sort_values(["day_obs", "seq"]).reset_index(drop=True)
+COLS = [
+    "day_obs",
+    "seq",
+    "src",
+    "cr2_uri",
+    "cr2_bytes",
+    "jpg_uri",
+    "lfa_cr2_uri",
+    "lfa_jpg_uri",
+]
+df = (
+    pd.DataFrame(rows.values())
+    .reindex(columns=COLS)
+    .sort_values(["day_obs", "seq"])
+    .reset_index(drop=True)
+)
 df["has_cr2"] = df.cr2_uri.notna()
 df["has_jpg"] = df.jpg_uri.notna()
 df.to_parquet(OUT / "frame_index.parquet")

@@ -18,6 +18,7 @@ Flags (each compared with the previous night that has the value):
 A refocus or zoom reset without a body/lens swap still needs a person: add the night to allsky_units.BREAKS and re-run
 the finalize (README issue 3).
 """
+
 import io, json, os, subprocess, sys, tempfile
 import numpy as np, pandas as pd
 from allsky_paths import ALLSKY_OUT, LFA_BUCKET, s3_client
@@ -55,7 +56,7 @@ def fwhm_zenith(day):
 
 
 def cam_temp(fr, n=6):
-    import exifread
+    from allsky_raw import read_tags
 
     s3 = s3_client()
     vals = []
@@ -65,9 +66,7 @@ def cam_temp(fr, n=6):
             b = s3.get_object(Bucket=LFA_BUCKET, Key=key, Range="bytes=0-262143")[
                 "Body"
             ].read()
-            t = exifread.process_file(io.BytesIO(b), details=True).get(
-                "MakerNote CameraTemperature"
-            )
+            t = read_tags(b, details=True).get("MakerNote CameraTemperature")
             vals.append(float(str(t).split()[0]))
         except Exception:
             pass

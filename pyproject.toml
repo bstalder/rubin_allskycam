@@ -1,7 +1,7 @@
 [project]
 name = "rubin-allskycam"
 version = "0.7.0"
-description = "Cloud, transparency and sky-brightness record from the Rubin Observatory all-sky camera (Canon 5D Mk IV + 8-15 mm fisheye, Cerro Pachon)"
+description = "Cloud, transparency and sky-brightness record from the Rubin Observatory all-sky camera (Canon 5D Mk IV, then EOS R6 Mark III from 2026-12-12; 8-15 mm fisheye, Cerro Pachon)"
 readme = "README.md"
 license = { text = "GPL-3.0-or-later OR BSD-3-Clause" }
 requires-python = ">=3.11"

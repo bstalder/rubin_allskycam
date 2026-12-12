@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""All-sky camera (Canon 5D Mk IV + EF 8-15 mm fisheye, Cerro Pachón) per-frame reducer.
+"""All-sky camera (Canon EOS 5D Mk IV until 2026-12-12, EOS R6 Mark III since; EF 8-15 mm fisheye, Cerro Pachón)
+per-frame reducer.
 
 For each night (day_obs) listed on the command line:
-  * stream every CR2 (LFA S3 or disk), read EXIF time/exposure, skip frames with sun alt > SUN_ALT_MAX
+  * stream every raw frame (CR2 or CR3; LFA S3 or disk), read EXIF time/exposure, skip frames with sun alt > SUN_ALT_MAX
   * decode the green Bayer plane (green[0::2,1::2]), subtract black, build a 4x-binned background
   * detect point sources (DAOStarFinder) on the high-passed plane
   * solve a tilt-aware fisheye astrometric model against the Yale BSC (refined from the epoch solution;
@@ -26,13 +27,18 @@ v5 (2026-10-10): looser DAOStarFinder shape cuts (DAO_SHAPE); otherwise identica
 v6 (2026-10-15): plate-scale scan (SCALE_SCAN, +-12 %) before the refine when the running solution matches poorly,
 and seeds are matched on body + lens only (the EXIF focal length is a rounded zoom reading): the 8-15 mm zoom of
 8323/0552 creeps after the 2026-10-10 restart (8 -> 9 mm tag on 10-12; a 9-mm seed came from 2024, before the re-mount).
+v7 (2026-12-12): reads the CR3 frames of the EOS R6 Mark III (body 165202001728, swapped in on 2026-12-12 between seq 112
+and 115): EXIF via allsky_raw.read_tags, black level by camera model (2048 for the R6 Mark III; LibRaw's is wrong), the
+green plane is 2320 x 3479 (was 2251 x 3372). CR2 output is unchanged.
 Run:  python allsky_reduce.py 20260520 20260521 --workers 32
 """
+
 import os, sys, io, json, time, argparse, pathlib, warnings, traceback
 import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
 from allsky_units import optics
+from allsky_raw import read_tags, black_level, WHITE
 
 warnings.filterwarnings("ignore")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -46,14 +52,12 @@ SUN_ALT_MAX = -12.0  # only frames darker than nautical twilight
 MIN_EXPTIME = 10.0  # night frames are 30 s; twilight frames 1 s are skipped
 V_CAT = 6.0  # catalog depth for matching / completeness
 NSIDE = 32  # DREAM convention
-BIN = (
-    8  # stored image binning (green plane 2251x3372 -> 281x421, edge rows/cols dropped)
-)
-BLACK = 2049.0
+BIN = 8  # stored image binning (green plane 2251x3372 -> 281x421 on the 5D Mk IV, 2320x3479 -> 290x434 on the R6 Mark III)
+BLACK = 2049.0  # 5D Mk IV; the reducer takes each frame's black level from allsky_raw.black_level (by EXIF model)
 MOON_EXCL_DEG = 25.0  # catalog stars closer than this to the moon are excluded from astrometry and completeness
 MATCH_MAX = 6000  # match against (up to) this many sharp detections, brightest first
 SITE = dict(lat=-30.2446, lon=-70.7494, height=2663.0)
-PIPE_VERSION = 6
+PIPE_VERSION = 7
 # DAOStarFinder shape cuts. v1-v4 used sharpness 0.1-1.2, roundness +-0.8, which rejects the soft, elongated off-axis
 # PSFs of the defocused configurations (FWHM 2.6-3.5 px): V<5 clear-sky completeness 0.67-0.84 there, 0.53-0.72 at
 # alt 20-30 deg. These cuts give 0.90-1.00 in every configuration for +0.005-0.014 chance matches (2026-10-10 test).
@@ -373,7 +377,7 @@ class Reducer:
         return p, n, rms, mode
 
     def reduce(self, uri, seq, day_obs):
-        import rawpy, exifread
+        import rawpy
         from astropy.time import Time
         import astropy.units as u
         from astropy.stats import sigma_clipped_stats
@@ -384,7 +388,8 @@ class Reducer:
         t0 = time.time()
         raw_bytes = self.fetch(uri)
         t_fetch = time.time() - t0
-        tags = exifread.process_file(io.BytesIO(raw_bytes), details=False)
+        tags = read_tags(raw_bytes)
+        black = black_level(tags)
         dto = str(tags["EXIF DateTimeOriginal"])
         cam_unit = unit_key(
             tags.get("EXIF BodySerialNumber"),
@@ -427,6 +432,8 @@ class Reducer:
             mjd=t.mjd,
             exptime=exptime,
             iso=iso,
+            model=str(tags.get("Image Model", "")).strip(),
+            black=black,
             sun_alt=sun_alt,
             moon_alt=moon_alt,
             moon_az=moon_az,
@@ -441,7 +448,7 @@ class Reducer:
         self.use_unit(cam_unit)
         # --- image
         r = rawpy.imread(io.BytesIO(raw_bytes))
-        g = r.raw_image_visible[0::2, 1::2].astype(np.float32) - BLACK
+        g = r.raw_image_visible[0::2, 1::2].astype(np.float32) - black
         ny, nx = g.shape
         bg8 = ndimage.median_filter(g[::8, ::8], size=11)
         bg = ndimage.zoom(bg8, 8, order=1)[:ny, :nx]
@@ -457,7 +464,7 @@ class Reducer:
         rec.update(
             sky_median_adu_s=float(np.median(g[inside]) / exptime),
             noise_adu=float(std),
-            sat_frac=float((g[inside] > 16383 - BLACK - 50).mean()),
+            sat_frac=float((g[inside] > WHITE - black - 50).mean()),
         )
         # --- detections
         # locally adaptive threshold: noise map from 8x8 blocks (moon glare, Milky Way), floored at 0.6*global
@@ -672,7 +679,7 @@ class Reducer:
             t_fetch_s=t_fetch,
             pipe_version=PIPE_VERSION,
         )
-        img8 = np.clip(gb + BLACK, 0, 65535).astype(
+        img8 = np.clip(gb + black, 0, 65535).astype(
             np.uint16
         )  # keep raw ADU scale (black re-added) for lossless storage
         return (
@@ -795,7 +802,7 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                     coords="horizon: theta=zenith angle, phi=azimuth (N=0,E=90)",
                     bin=BIN,
                     plane="green[0::2,1::2]",
-                    img_units="ADU (black 2049 included)",
+                    img_units="ADU (black level included: 2049 5D Mk IV, 2048 R6 Mark III)",
                     sky_units="ADU/s above black",
                 )
             )
@@ -812,12 +819,17 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                     compression="gzip",
                     compression_opts=4,
                 )
+            # a swap night with dark frames from both bodies has two image sizes: zero-pad to the larger one
+            shp = np.max([mp["img8"].shape for mp in maps], axis=0)
+            img8 = np.zeros((len(maps), *shp), np.uint16)
+            for j, mp in enumerate(maps):
+                img8[j, : mp["img8"].shape[0], : mp["img8"].shape[1]] = mp["img8"]
             h.create_dataset(
                 "img8",
-                data=np.stack([mp["img8"] for mp in maps]),
+                data=img8,
                 compression="gzip",
                 compression_opts=4,
-                chunks=(1, *maps[0]["img8"].shape),
+                chunks=(1, *img8.shape[1:]),
             )
             h.create_dataset("astrometry_p", data=np.stack([mp["p"] for mp in maps]))
         good = frames[frames.reduced & (frames.ast_n > 100)]

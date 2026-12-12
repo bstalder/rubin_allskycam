@@ -3,7 +3,8 @@
 
 The Canon 5D Mk IV writes no shutter count to EXIF (exiftool decodes none for this model; MakerNote
 FileNumber is 0 because the host names the files), so actuations are counted from the archive: one
-archived frame = one mechanical actuation (CR2+JPEG is a single shot).  This is a LOWER bound -- shots
+archived frame = one mechanical actuation (CR2/CR3 + JPEG is a single shot).  From 2026-12-12 the body is an
+EOS R6 Mark III writing CR3; allsky_raw.read_tags reads its EXIF (exifread alone cannot).  This is a LOWER bound -- shots
 before 2021-07-10, test frames and any un-archived gaps are not seen.
 
 Serials are read from the first and last frame of every night; a night whose two ends differ is
@@ -13,10 +14,12 @@ Output: index/unit_nights.parquet  (day_obs, first/last frame serials, n_frames,
         index/unit_epochs.parquet  (one row per contiguous unit epoch with frame counts)
 Run with `python3 -E` (not `-P`: the script directory must stay on sys.path for allsky_paths).
 """
+
 import io, os, pathlib, sys
 from concurrent.futures import ThreadPoolExecutor
-import exifread, pandas as pd
+import pandas as pd
 from allsky_paths import ALLSKY_OUT, LFA_BUCKET, LFA_PREFIX, s3_client
+from allsky_raw import read_tags, raw_ext
 
 IDX = ALLSKY_OUT / "index"
 HDR_BYTES = 262144
@@ -45,11 +48,11 @@ def read_header(uri):
 
 def exif(uri):
     try:
-        t = exifread.process_file(io.BytesIO(read_header(uri)), details=True)
+        t = read_tags(
+            read_header(uri), details=True
+        )  # names stripped (exifread pads some MakerNote names)
     except Exception as e:  # truncated / corrupt file
         return {"err": repr(e)[:80]}
-    # exifread pads some MakerNote names with a trailing space
-    t = {k.strip(): v for k, v in t.items()}
     return {c: (str(t[n]).strip() if n in t else None) for c, n in TAGS.items()}
 
 
@@ -98,7 +101,7 @@ if __name__ == "__main__":
     ):
         for o in page.get("Contents", []):
             name = o["Key"].rsplit("/", 1)[-1]
-            if name.startswith("asc") and name.endswith(".cr2"):
+            if name.startswith("asc") and raw_ext(name):
                 new.append(
                     {
                         "day_obs": int("20" + name[3:9]),

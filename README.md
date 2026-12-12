@@ -1,6 +1,6 @@
 # rubin_allskycam — all-sky camera cloud reduction
 
-Reduction of the Rubin Observatory all-sky camera (Canon 5D Mark IV + EF 8–15 mm fisheye, Cerro Pachón; "allskycam" below, to keep it distinct from LSSTCam) into a measured per-frame cloud, transparency and sky-brightness record, 2021-07 → present.
+Reduction of the Rubin Observatory all-sky camera (Canon EOS 5D Mark IV until 2026-12-12, EOS R6 Mark III since, with an EF 8–15 mm fisheye, Cerro Pachón; "allskycam" below, to keep it distinct from LSSTCam) into a measured per-frame cloud, transparency and sky-brightness record, 2021-07 → present.
 
 This repository is being **handed over to DM to operate automatically**. Until 2026-10-30 it ran by hand at USDF as `earlyoperations/system_performance/allsky/` in [bstalder/rubin_notebooks](https://github.com/bstalder/rubin_notebooks), and its git history is carried over. Its main consumer is the ROSP-11 time-loss analysis in [lsst/sp_notebooks `tracking_hub/ops/rosp-11_time_loss_accounting/`](https://github.com/lsst/sp_notebooks/tree/main/tracking_hub/ops/rosp-11_time_loss_accounting): `allsky_cloud_analysis.ipynb` (validation against the flag, LSSTCam zero points and DREAM, climatology, deep index §6.1) and `weather_downtime_analysis.ipynb`. The long-baseline weather-downtime fraction for the scheduler simulations is a record in rubin_notebooks `earlyoperations/system_performance/weather_downtime_climatology.ipynb`.
 
@@ -17,9 +17,9 @@ Contact: Brian Stalder.
 ## What the pipeline does
 
 1. **Index** both raw archives (`build_frame_index.py`) and read the camera body/lens serials of every night from EXIF (`build_unit_history.py`). Three bodies and three lenses were swapped six times; see *Camera units* below.
-2. **Reduce** each night (`allsky_reduce.py`), about 1.5 min a night at 48–60 workers. For every 30 s dark frame (sun < −12°), read the CR2 green plane and find stars (DAOStarFinder). Solve a tilt-aware fisheye astrometric model against the Yale BSC, refining the running solution and following the plate-scale creep. Then match BSC V < 6 stars, fit a zero point, and write HEALPix NSIDE-32 maps of catalog stars, detected stars and sky brightness, plus streaks and an 8×-binned image.
+2. **Reduce** each night (`allsky_reduce.py`), about 1.5 min a night at 48–60 workers. For every 30 s dark frame (sun < −12°), read the raw (CR2 or CR3) green plane and find stars (DAOStarFinder). Solve a tilt-aware fisheye astrometric model against the Yale BSC, refining the running solution and following the plate-scale creep. Then match BSC V < 6 stars, fit a zero point, and write HEALPix NSIDE-32 maps of catalog stars, detected stars and sky brightness, plus streaks and an 8×-binned image.
 3. **Derive** (`finalize_rerun.sh`): re-gate astrometry from the stored detections (`regate_frames.py`), then build a clear-sky completeness model P(detect | V, alt, local sky) per service stint × month (`build_completeness.py`). The per-frame **cloud index** = 1 − observed/expected for V < 5.5 stars above 20°, per frame and per NSIDE-8 cell (`cloud_metric.py`). Finally write the summary tables (`build_index_tables.py`, `build_nightly.py`).
-4. **Deep index** (`finalize_deep.sh`): Hipparcos V < 7.5 matched to the same detections with no CR2 re-read (`deep_match.py`), with its own completeness model (`build_completeness_deep.py`). It gives `cloud_idx_deep` and `ext_deep`, a grey extinction in magnitudes that is sensitive to thin cloud, plus NSIDE-8/16 cell maps (`cloud_metric_deep.py`, `build_deep_tables.py`). It runs alongside the standard index and does not replace it.
+4. **Deep index** (`finalize_deep.sh`): Hipparcos V < 7.5 matched to the same detections with no raw re-read (`deep_match.py`), with its own completeness model (`build_completeness_deep.py`). It gives `cloud_idx_deep` and `ext_deep`, a grey extinction in magnitudes that is sensitive to thin cloud, plus NSIDE-8/16 cell maps (`cloud_metric_deep.py`, `build_deep_tables.py`). It runs alongside the standard index and does not replace it.
 
 `follow_night.sh` runs steps 1–4 for one night in progress: it re-reduces hourly and finalizes at the end.
 
@@ -30,7 +30,8 @@ Contact: Brian Stalder.
 | `allsky_paths.py` | **site configuration**: product root, raw archives, S3 endpoint/profile/bucket, external cache dir; all overridable by environment | yes |
 | `allsky_units.py` | camera service stints (`stint_keys`), manual refocus `BREAKS`, young-stint `PROXY` | yes (see issue 3) |
 | `build_frame_index.py`, `build_unit_history.py` | archive index, camera body/lens per night | yes |
-| `allsky_reduce.py` | per-frame reduction (the only step that reads CR2s) | yes |
+| `allsky_reduce.py` | per-frame reduction (the only step that reads raw frames) | yes |
+| `allsky_raw.py` | raw-frame metadata: EXIF of CR2 / CR3 / JPEG under one set of names, black level by camera model | — |
 | `regate_frames.py`, `build_completeness.py`, `cloud_metric.py`, `build_index_tables.py` | standard cloud index | yes |
 | `deep_match.py`, `build_completeness_deep.py`, `cloud_metric_deep.py`, `build_deep_tables.py` | deep cloud index | yes |
 | `finalize_rerun.sh`, `finalize_deep.sh`, `follow_night.sh`, `run_nights.sbatch` | drivers (manual, USDF Slurm) | replace with DM orchestration |
@@ -58,7 +59,7 @@ All site paths are in `allsky_paths.py`, and each can be overridden by environme
 | `SYSTEM_PERFORMANCE_DATA_DIR` | `/sdf/data/rubin/user/stalder/system_performance_data` | `build_nightly.py`, `build_dream_dense.py` (required); `build_completeness.py` (optional) |
 | `PYTHON` | `lsst-scipipe-13.0.0` interpreter in the shell drivers | drivers |
 
-Dependencies (`pyproject.toml`): numpy, pandas, pyarrow, scipy, astropy, photutils, healpy, h5py, **rawpy** (CR2 decoding, LibRaw), **exifread**, boto3, opencv-python-headless; optionally matplotlib for the viz scripts. All are in `lsst-scipipe-13.0.0`.
+Dependencies (`pyproject.toml`): numpy, pandas, pyarrow, scipy, astropy, photutils, healpy, h5py, **rawpy** (CR2/CR3 decoding; LibRaw 0.22.1, rawpy 0.27, reads the R6 Mark III CR3), **exifread** (CR2/JPEG; CR3 metadata through `allsky_raw.py`), boto3, opencv-python-headless; optionally matplotlib for the viz scripts. All are in `lsst-scipipe-13.0.0`.
 
 ## Running at USDF
 
@@ -149,19 +150,22 @@ Known limitations of the measurement (relevant to whoever owns the data): the st
 | disk | 2021-07-10 → 2024-02-26 | `/sdf/data/rubin/offline/allsky/storage/utYYMMDD/` |
 | LFA | 2024-02-06 → present | `s3://rubinobs-lfa-cp/AllSkyCamera/YYYY/MM/DD/` via `https://s3dfrgw.slac.stanford.edu/`, profile `lfa` in `~/.lsst/aws-credentials.ini` |
 
-One CR2 (+JPEG) per minute, ~850 frames per `day_obs` (seq 0001 at 12:00 UTC), 30 s ISO 400 f/4 at night.
-**Use the CR2** (14-bit linear, sky ≈ 15–35 ADU above black 2049, noise ≈ 5 ADU); the JPEG sky is quantized to a few DN.
+One raw frame (+JPEG) per minute, ~850 frames per `day_obs` (seq 0001 at 12:00 UTC), 30 s ISO 400 f/4 at night. The raw frame is a CR2 from the 5D Mark IV bodies (to 2026-12-12 seq 112) and a CR3 from the R6 Mark III (from seq 115); the index keeps both in the `cr2_uri` / `cr2_bytes` / `has_cr2` columns.
+**Use the raw frame** (14-bit linear, sky ≈ 15–35 ADU above black 2049, noise ≈ 5 ADU on the 5D Mark IV); the JPEG sky is quantized to a few DN.
+
+**EOS R6 Mark III (from 2026-12-12).** Body 165202001728 (internal VQ0134966, firmware 1.0.2) with lens 7520000165 at 8 mm, the lens of the sharp-focus 2022 and 2025–26 stints, so the unit is `1728/0165` and the stint `1728/0165@20261212`. The sensor is 6960 × 4640 (green plane 2320 × 3479, was 2251 × 3372; pixel 5.16 µm, was 5.36), RGBG like the 5D, so the plate scale in px/rad is about 4 % larger for the same zoom. On the first daytime frame the fisheye disk is centred at (1731, 1155) green-plane px with radius 1125 px. LibRaw decodes the CR3, but its per-channel black level for this body is wrong ([0, 32, 96, 64]); the optical-black margins read 2048 in all four Bayer planes (rms 7.2–7.6 ADU at ISO 400), so `allsky_raw.BLACK_BY_MODEL` sets the black level by EXIF model. `exifread` does not parse CR3; its EXIF sits in the `CMT1`–`CMT3` boxes in the first 30 kB, which `allsky_raw.read_tags` reads (including the MakerNote camera temperature). The camera JPEG is 6960 × 4640 too (about 4.3 MB, was 1 MB). The 2026-12-12 swap was in daytime (last CR2 21:30 UTC, first CR3 22:15 UTC), so no night mixes bodies.
 Focal length changed over time (EXIF): 8 mm (2021-07, 2022, 2026) / 9 mm (2021-10 → 2024-04) / 10 mm (2024-10 → 2025); the illuminated disk radius (1070–1300 px in the green plane) tracks it and the astrometric bootstrap rescales from it.
 
-**Camera units.** Three Canon bodies and three lenses were swapped six times (`build_unit_history.py` reads the EXIF body/lens serials of every night → `index/unit_nights.parquet`, `index/unit_epochs.parquet`). Every swap happened in daytime. A unit is labelled `body/lens/focal` by the serials' last four digits, e.g. `8323/0552/10`. The camera writes no shutter count; archived frames per body are a lower bound on actuations.
+**Camera units.** Four Canon bodies (three 5D Mark IV, then an R6 Mark III from 2026-12-12) and three lenses were swapped seven times (`build_unit_history.py` reads the EXIF body/lens serials of every night → `index/unit_nights.parquet`, `index/unit_epochs.parquet`). Every swap happened in daytime. A unit is labelled `body/lens/focal` by the serials' last four digits, e.g. `8323/0552/10`. The camera writes no shutter count; archived frames per body are a lower bound on actuations.
 
-Shutter actuations (archived frames, one CR2+JPEG pair = one shot) as of 2026-10-10 23:01 UTC (the epoch table below is updated to 2026-10-30). These are lower bounds: shots before 2021-07-10, test shots and archive gaps are not counted. Canon rates the 5D Mk IV shutter at 150,000 actuations.
+Shutter actuations (archived frames, one raw + JPEG pair = one shot); the 5D Mark IV counts are final (B2 to 2026-12-12 seq 112). These are lower bounds: shots before 2021-07-10, test shots and archive gaps are not counted. Canon rates the 5D Mk IV shutter at 150,000 actuations.
 
 | body (serial) | internal serial | epochs in service | archived actuations |
 |---|---|---|---|
 | B1 087231009118 | EK0899619 | 2021-07-10 → 2022-05-20, 2025-12-04 → 2026-07-18 | 433,915 |
-| B2 086022008323 | EK0893336 | 2022-05-20 → 2023-02-13, 2023-11-18 → 2025-12-04, 2026-10-10 → (in service) | 775,894 |
+| B2 086022008323 | EK0893336 | 2022-05-20 → 2023-02-13, 2023-11-18 → 2025-12-04, 2026-10-10 → 2026-12-12 | 827,187 |
 | B3 087231009127 | EK0943226 | 2023-02-14 → 2023-11-18 | 222,806 |
+| B4 165202001728 (EOS R6 Mark III) | VQ0134966 | 2026-12-12 → (in service) | — |
 
 | epoch | body | lens | nights | frames |
 |---|---|---|---|---|
@@ -171,7 +175,8 @@ Shutter actuations (archived frames, one CR2+JPEG pair = one shot) as of 2026-10
 | 2023-02-14 → 2023-11-18 | B3 | 7220000545 | 261 | 222,806 |
 | 2023-11-18 → 2025-12-04 | B2 | 7220000552 | 725 | 611,133 |
 | 2025-12-04 → 2026-07-18 | B1 | 7520000165 | 224 | 197,448 |
-| 2026-10-10 → | B2 | 7220000552 | 21 | 16,789 |
+| 2026-10-10 → 2026-12-12 | B2 | 7220000552 | 64 | 51,429 |
+| 2026-12-12 → | B4 | 7520000165 | | |
 
 The archive averages ~850 frames per night (B2's 2023–25 epoch: 611,133 frames over 725 nights), so a body in continuous service adds roughly 0.3 M actuations a year. Re-run `build_unit_history.py` to update the counts; it rewrites `index/unit_epochs.parquet` and prints the per-body totals.
 **Directory dates.** 2021-07 → 2022-05 directories are UTC dates, not Rubin nights (EXIF time − dir date ≈ −12 h), so each holds the end of one night and the start of the next. From v4 every frame carries `night` (EXIF time − 12 h); nightly tables are keyed on it, while `(day_obs = directory date, seq)` stays the unique frame key.
