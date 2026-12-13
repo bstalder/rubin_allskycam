@@ -21,7 +21,7 @@ the finalize (README issue 3).
 
 import io, json, os, subprocess, sys, tempfile
 import numpy as np, pandas as pd
-from allsky_paths import ALLSKY_OUT, LFA_BUCKET, s3_client
+from allsky_paths import ALLSKY_OUT, s3_client
 
 OUT = ALLSKY_OUT
 TSV = OUT / "logs" / "daily_summary.tsv"
@@ -58,14 +58,19 @@ def fwhm_zenith(day):
 def cam_temp(fr, n=6):
     from allsky_raw import read_tags
 
-    s3 = s3_client()
+    s3 = None
     vals = []
     for uri in fr.uri.iloc[np.linspace(0, len(fr) - 1, min(n, len(fr))).astype(int)]:
         try:
-            key = uri.split(f"{LFA_BUCKET}/", 1)[1]
-            b = s3.get_object(Bucket=LFA_BUCKET, Key=key, Range="bytes=0-262143")[
-                "Body"
-            ].read()
+            if str(uri).startswith("s3://"):
+                s3 = s3 or s3_client()
+                bucket, key = uri[5:].split("/", 1)
+                b = s3.get_object(Bucket=bucket, Key=key, Range="bytes=0-262143")[
+                    "Body"
+                ].read()
+            else:  # disk archive (2021-07 -> 2024-02): a local path
+                with open(uri, "rb") as f:
+                    b = f.read(262144)
             t = read_tags(b, details=True).get("MakerNote CameraTemperature")
             vals.append(float(str(t).split()[0]))
         except Exception:
@@ -80,6 +85,9 @@ def night_row(day, un):
     if not fp.exists():
         return row | {"flags": "NOFRAMES"}, swapped
     fr = pd.read_parquet(fp)
+    # a night of daylight / short-exposure skips or error rows only has none of the reduction columns
+    if "ast_mode" not in fr.columns or not (fr.reduced == True).any():
+        return row | {"n_dark": 0, "flags": "NOFRAMES"}, swapped
     dk = fr[(fr.reduced == True) & (fr.sun_alt < -18)]
     ok = dk.ast_mode != "failed"
     starry = dk.n_det > 5000
@@ -93,14 +101,14 @@ def night_row(day, un):
     js = OUT / "calib" / "astrometry" / f"{day}.json"
     if js.exists():
         j = json.load(open(js))
+        from allsky_reduce import axis_tilt_deg
+
         rv = j.get("rot_vec")
         row |= {
             "f_px": round(j["f_px_per_rad"], 1),
-            # from the stored rotation (as the frames' ast_tilt_deg): until 2026-12-13 the file's optical_axis_tilt_deg
-            # was the bootstrap seed's on every night
-            "tilt_deg": (
-                round(float(np.degrees(np.hypot(rv[0], rv[1]))), 2) if rv else np.nan
-            ),
+            # from the stored rotation: until 2026-12-13 the file's optical_axis_tilt_deg was the bootstrap seed's
+            # on every night
+            "tilt_deg": round(axis_tilt_deg(rv), 2) if rv else np.nan,
             "cx": round(j["cx"], 1),
             "cy": round(j["cy"], 1),
         }

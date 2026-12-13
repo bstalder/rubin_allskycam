@@ -108,6 +108,19 @@ def project(p, alt, az, flip):
     return cx + rr * np.cos(phi) * flip, cy + rr * np.sin(phi)
 
 
+def axis_tilt_deg(rot_vec):
+    """Angle (deg) between the optical axis and the zenith for a solution's rotation vector: the angle of the rotated
+    z-axis, acos(R[2, 2]). The norm of the vector's x, y part is NOT this angle once the roll is large (allskycam
+    roll ~258 deg: the norm is ~2.9x the tilt)."""
+    from scipy.spatial.transform import Rotation
+
+    return float(
+        np.degrees(
+            np.arccos(np.clip(Rotation.from_rotvec(rot_vec).as_matrix()[2, 2], -1, 1))
+        )
+    )
+
+
 def deproject(p, x, y, flip):
     """Pixel -> (alt, az) by inverting the radial polynomial numerically (vectorised Newton)."""
     from scipy.spatial.transform import Rotation
@@ -257,7 +270,8 @@ class Reducer:
     def refine_astrometry(
         self, stars, alt, az, vmag, disk_c=None, moon=None, scan=True, offsets=False
     ):
-        """Refine the fisheye solution on bright stars. Returns (p, n_matched@3px, rms, mode).
+        """Refine the fisheye solution on bright stars. Returns (p, n_matched@3px, rms, mode, flip); flip is the
+        handedness that goes with p (the running self.flip when the fit failed).
         mode: refine (small update of the running solution) | bootstrap (coarse search after the camera moved)
               | failed (too few stars: clouds / moon; the running solution is returned unchanged).
         offsets: also start the bootstrap from centres +-30 px around the disk centre. For a unit with no seed
@@ -346,7 +360,7 @@ class Reducer:
                             best = (n, pp, fl)
             n, pp, fl = best
             if pp is None or n < max(12, 0.3 * nb):
-                return self.p.copy(), int(n), np.nan, "failed"
+                return self.p.copy(), int(n), np.nan, "failed", self.flip
             p, flip = pp, fl
             tols = [
                 (25.0, [0, 1, 4, 5]),
@@ -384,12 +398,14 @@ class Reducer:
                 return self.refine_astrometry(
                     stars, alt, az, vmag, disk_c, moon, scan=False, offsets=offsets
                 )
-            return self.p.copy(), n, rms, "failed"
+            return self.p.copy(), n, rms, "failed", self.flip
         if (
             n >= 40 and rms < 1.2
         ):  # adopt as the running solution for the rest of this worker's frames
             self.p, self.flip = p.copy(), flip
-        return p, n, rms, mode
+        # the flip belongs to the returned p: a bootstrap that is not adopted as the running solution (n < 40 or
+        # rms >= 1.2 px) may have fitted the other handedness than self.flip
+        return p, n, rms, mode, flip
 
     def reduce(self, uri, seq, day_obs):
         import rawpy
@@ -536,7 +552,7 @@ class Reducer:
         rec["n_det"] = len(stars)
         # --- astrometry + catalog match
         alt, az = self.catalog_altaz(t)
-        p, n_ast, rms, mode = self.refine_astrometry(
+        p, n_ast, rms, mode, flip = self.refine_astrometry(
             stars,
             alt,
             az,
@@ -546,22 +562,23 @@ class Reducer:
             offsets=optics(cam_unit) != optics(self.unit)
             and optics(cam_unit) not in self.unit_sols,
         )
-        flip = self.flip if mode != "failed" else self.flip
         rec.update(
-            ast_flip=int(self.flip),
+            ast_flip=int(flip),
             ast_n=n_ast,
             ast_rms_px=rms,
             ast_mode=mode,
             ast_cx=float(p[0]),
             ast_cy=float(p[1]),
             ast_roll=float(p[4]),
+            # NOT the axis tilt: the x, y norm of the rotation vector (~2.9x axis_tilt_deg at the allskycam roll).
+            # Kept as it has been since v1 so the column means one thing over 2021-2026; fix at a full re-reduction.
             ast_tilt_deg=float(np.degrees(np.hypot(p[2], p[3]))),
             disk_cx=disk_c[0] if disk_c else np.nan,
             disk_cy=disk_c[1] if disk_c else np.nan,
             disk_R=disk_c[2] if disk_c else np.nan,
         )
         up = alt > 5
-        cx_, cy_ = project(p, alt[up], az[up], self.flip)
+        cx_, cy_ = project(p, alt[up], az[up], flip)
         if len(stars):
             d, i = cKDTree(stars[:, :2]).query(
                 np.c_[cx_, cy_], distance_upper_bound=3.0
@@ -642,7 +659,7 @@ class Reducer:
         gb = g[:gy, :gx].reshape(ny // BIN, BIN, nx // BIN, BIN).mean(axis=(1, 3))
         by, bx = np.mgrid[: gb.shape[0], : gb.shape[1]]
         bxc, byc = (bx + 0.5) * BIN, (by + 0.5) * BIN
-        balt, baz = deproject(p, bxc.ravel(), byc.ravel(), self.flip)
+        balt, baz = deproject(p, bxc.ravel(), byc.ravel(), flip)
         inb = (np.hypot(bxc.ravel() - cx, byc.ravel() - cy) < 0.96 * R) & (balt > 0)
         pix_sky = self.hp.ang2pix(
             NSIDE, np.radians(90 - balt[inb]), np.radians(baz[inb])
@@ -686,7 +703,7 @@ class Reducer:
         rec["n_streaks"] = len(streaks)
         # --- detections table with alt/az
         if len(stars):
-            dalt, daz = deproject(p, stars[:, 0], stars[:, 1], self.flip)
+            dalt, daz = deproject(p, stars[:, 0], stars[:, 1], flip)
             cat = pd.DataFrame(
                 dict(
                     seq=seq,
@@ -974,7 +991,7 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                     f_px_per_rad=float(p[5]),
                     k1=float(p[6]),
                     k2=float(p[7]),
-                    optical_axis_tilt_deg=float(np.degrees(np.hypot(p[2], p[3]))),
+                    optical_axis_tilt_deg=axis_tilt_deg(p[2:5]),
                     zenith_px_scale_arcmin=float(np.degrees(1 / p[5]) * 60),
                     horizon_r_px=float(p[5] * th * (1 + p[6] * th**2 + p[7] * th**4)),
                     flip=int(best.ast_flip),

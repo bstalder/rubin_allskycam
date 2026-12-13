@@ -157,7 +157,9 @@ if __name__ == "__main__":
             jobs.setdefault(int(d), []).append((KI[key], g.seq.values))
     n_all = np.zeros((len(KEYS), NV * NA * NS))
     n_det = np.zeros_like(n_all)
-    # ALLSKY_STRICT=1 (daily_catchup.sbatch): a night that cannot be read (e.g. weka 'Remote I/O error') fails the step instead of being skipped
+    # ALLSKY_STRICT=1 (daily_catchup.sbatch): a night that cannot be read (e.g. weka 'Remote I/O error') or whose
+    # deep_matches / maps file is missing fails the step instead of being skipped. Every job comes from a
+    # reference-frame record, so a missing input would silently drop reference samples from the model.
     errors = []
     with ProcessPoolExecutor(48) as ex:
         for j, (d, res) in enumerate(
@@ -169,8 +171,7 @@ if __name__ == "__main__":
                     d,
                     flush=True,
                 )
-                if res == "error":
-                    errors.append(d)
+                errors.append(d)
                 continue
             for ki, n, k in res:
                 n_all[ki] += n
@@ -199,7 +200,7 @@ if __name__ == "__main__":
     tab["p_det"] = tab.n_det / tab.n
     if errors and os.environ.get("ALLSKY_STRICT") == "1":
         sys.exit(
-            f"{len(errors)} nights unreadable ({errors[:5]}...): deep model NOT written"
+            f"{len(errors)} nights missing or unreadable ({errors[:5]}...): deep model NOT written"
         )
     tab.to_parquet(OUT / "calib" / "clear_sky_completeness_deep.parquet")
     print("saved", tab.shape, "samples", int(tab.n.sum()), f"{time.time()-t0:.0f}s")
