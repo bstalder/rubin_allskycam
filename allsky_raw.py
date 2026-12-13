@@ -25,6 +25,11 @@ WHITE = 16383.0  # 14-bit raw maximum on both bodies
 # Top of the linear range (raw ADU) by EXIF model, for saturation flags. R6 Mark III: the CR3 metadata's
 # LinearityUpperMargin, 12735, well below the 14-bit maximum. The 5D Mk IV keeps the 14-bit maximum used since v1.
 LINEAR_BY_MODEL = {"Canon EOS R6 Mark III": 12735.0}
+# Bright-star saturation cut for the zero-point fit, by EXIF model: raw ADU (black included) at which a star whose 3x3
+# core reaches it is left out of the fit. R6 Mark III: its linear limit (at ISO 400 stars of V ~ 0 reach it, at ISO 800
+# V ~ 0.8). 5D Mk IV: no cut, so the 2021-2026 zero points stay as they are; adding one changes them and needs the
+# whole archive re-reduced.
+STAR_SAT_BY_MODEL = {"Canon EOS R6 Mark III": LINEAR_BY_MODEL["Canon EOS R6 Mark III"]}
 
 
 def _model(tags):
@@ -59,6 +64,11 @@ def black_level(tags):
 def linear_limit(tags):
     """Highest raw value (ADU, black included) still on the linear response, for saturation flags."""
     return LINEAR_BY_MODEL.get(_model(tags), WHITE)
+
+
+def star_sat_level(tags):
+    """Raw ADU (black included) at which a star is left out of the zero-point fit, or None for no cut."""
+    return STAR_SAT_BY_MODEL.get(_model(tags))
 
 
 def _cr3_boxes(buf, names=(b"CMT1", b"CMT2", b"CMT3")):

@@ -13,7 +13,8 @@ For each night (day_obs) listed on the command line:
   * detect elongated features (satellite / aircraft streaks)
   * store an 8x-binned calibrated green image
 Outputs under OUT/<kind>/<day_obs>.* :
-  frames/   <day_obs>.parquet   one row per frame (scalars: time, exposure, sun/moon, n_det, n_match, frac_det, zp, k, sky, rms, flags)
+  frames/   <day_obs>.parquet   one row per frame (scalars: time, exposure, sun/moon, n_det, n_match, frac_det, zp, k, sky, rms, flags;
+                                n_phot_sat = saturated stars left out of the zp fit, NaN for a model without a cut)
   catalogs/ <day_obs>.parquet   all detections (frame seq, x, y, flux, peak, sharpness, roundness, alt, az)
   matches/  <day_obs>.parquet   catalog stars with detected flag and m_inst (seq, HR, Vmag, alt, az, x, y, detected, m_inst)
   streaks/  <day_obs>.parquet   elongated components (seq, x0,y0,x1,y1, length_px, flux)
@@ -40,7 +41,7 @@ import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
 from allsky_units import optics
-from allsky_raw import read_tags, black_level, linear_limit
+from allsky_raw import read_tags, black_level, linear_limit, star_sat_level
 
 warnings.filterwarnings("ignore")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -405,6 +406,7 @@ class Reducer:
         tags = read_tags(raw_bytes)
         black = black_level(tags)
         white = linear_limit(tags)
+        star_sat = star_sat_level(tags)
         dto = str(tags["EXIF DateTimeOriginal"])
         cam_unit = unit_key(
             tags.get("EXIF BodySerialNumber"),
@@ -498,6 +500,7 @@ class Reducer:
         src = DAOStarFinder(fwhm=4.0, threshold=5.0, **DAO_SHAPE)(hp_img / sd)
         if src is None or len(src) == 0:
             stars = np.zeros((0, 7))
+            sat_star = np.zeros(0, bool)
         else:
             src = src.to_pandas()
             xi = np.clip(np.round(src.xcentroid.values).astype(int), 0, nx - 1)
@@ -508,6 +511,17 @@ class Reducer:
             src["peak"] = hp_img[yi, xi]
             src["snr"] = src.peak / sd[yi, xi]
             src = src.sort_values("flux", ascending=False)
+            # saturated star: its raw (black-subtracted) 3x3 core reaches the model's cut, if it has one
+            if star_sat is None:
+                sat_star = np.zeros(len(src), bool)
+            else:
+                xs = np.clip(np.round(src.xcentroid.values).astype(int), 1, nx - 2)
+                ys = np.clip(np.round(src.ycentroid.values).astype(int), 1, ny - 2)
+                core = np.max(
+                    [g[ys + dy, xs + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)],
+                    axis=0,
+                )
+                sat_star = core > star_sat - black - 50
             stars = src[
                 [
                     "xcentroid",
@@ -558,9 +572,11 @@ class Reducer:
                 -2.5 * np.log10(np.where(det, stars[np.where(det, i, 0), 2], 1.0)),
                 np.nan,
             )
+            satd = det & sat_star[np.where(det, i, 0)]
         else:
             det = np.zeros(up.sum(), bool)
             minst = np.full(up.sum(), np.nan)
+            satd = np.zeros(up.sum(), bool)
         m = pd.DataFrame(
             dict(
                 seq=seq,
@@ -594,9 +610,14 @@ class Reducer:
             else np.nan
         )
         rec["n_cat_alt30_V5"] = int((far.Vmag < 5).sum())
-        ph = m[
+        use = (
             m.detected & (m.Vmag < 5.5) & (m.alt > 20) & (m.moon_sep > MOON_EXCL_DEG)
-        ]
+        ).values
+        # n_phot_sat: saturated stars left out of the fit; NaN for a model without a cut
+        rec["n_phot_sat"] = (
+            float((use & satd).sum()) if star_sat is not None else np.nan
+        )
+        ph = m[use & ~satd]
         if len(ph) >= 15:
             X = 1 / np.cos(np.radians(90 - ph.alt.values))
             A = np.c_[np.ones(len(ph)), X]
