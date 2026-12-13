@@ -29,7 +29,9 @@ and seeds are matched on body + lens only (the EXIF focal length is a rounded zo
 8323/0552 creeps after the 2026-10-10 restart (8 -> 9 mm tag on 10-12; a 9-mm seed came from 2024, before the re-mount).
 v7 (2026-12-12): reads the CR3 frames of the EOS R6 Mark III (body 165202001728, swapped in on 2026-12-12 between seq 112
 and 115): EXIF via allsky_raw.read_tags, black level by camera model (2048 for the R6 Mark III; LibRaw's is wrong), the
-green plane is 2320 x 3479 (was 2251 x 3372). CR2 output is unchanged.
+green plane is 2320 x 3479 (was 2251 x 3372). CR2 output is unchanged. A unit with no seed of its own (first night of
+a new body or lens) gets a wider bootstrap (disk centre +-30 px, running k1) and a second pass seeded from its best
+frame, and its night solution is kept at the running-solution standard (README, v7).
 Run:  python allsky_reduce.py 20260520 20260521 --workers 32
 """
 
@@ -252,11 +254,14 @@ class Reducer:
         self.unit = unit
 
     def refine_astrometry(
-        self, stars, alt, az, vmag, disk_c=None, moon=None, scan=True
+        self, stars, alt, az, vmag, disk_c=None, moon=None, scan=True, offsets=False
     ):
         """Refine the fisheye solution on bright stars. Returns (p, n_matched@3px, rms, mode).
         mode: refine (small update of the running solution) | bootstrap (coarse search after the camera moved)
               | failed (too few stars: clouds / moon; the running solution is returned unchanged).
+        offsets: also start the bootstrap from centres +-30 px around the disk centre. For a unit with no seed
+              of its own (new body or lens): the zenith need not sit at the disk centre (R6 Mark III 2026-12-12:
+              34 px off, vs <=20 px for the 5D bodies), and a zero-tilt start 34 px off matches too few stars.
         """
         from scipy.optimize import least_squares
         from scipy.spatial import cKDTree
@@ -302,14 +307,23 @@ class Reducer:
             best = (0, None, flip)
             f0 = p[5]
             f_disk = p[5] * disk_c[2] / self.sol["disk_R_px"] if disk_c else p[5]
+            shifts = (
+                [(dx, dy) for dx in (-30, 0, 30) for dy in (-30, 0, 30)]
+                if offsets
+                else [(0, 0)]
+            )
             seeds = [(p[0], p[1], f0)] + (
                 [
-                    (disk_c[0], disk_c[1], f_disk * k)
+                    (disk_c[0] + dx, disk_c[1] + dy, f_disk * k)
+                    for dx, dy in shifts
                     for k in (0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15)
                 ]
                 if disk_c
                 else [(p[0], p[1], f0 * k) for k in (0.85, 1.0, 1.15)]
             )
+            # every lens so far has k1 = -0.036..-0.041 (7 % of the radius at alt 12 deg): start a new unit from the
+            # running k1 instead of an undistorted model (a 5D re-mount keeps the v6 start, k1 = 0)
+            k1_0 = p[6] if offsets else 0.0
             for cx0, cy0, fs in seeds:
                 for fl in (1, -1):
                     for rz in np.radians(np.arange(0, 360, 1.5)):
@@ -321,7 +335,7 @@ class Reducer:
                             0.0,
                             rz,
                             fs,
-                            0.0,
+                            k1_0,
                             0.0,
                         )
                         x, y = project(pp, A, Z, fl)
@@ -367,7 +381,7 @@ class Reducer:
                 scanned
             ):  # the scanned scale led nowhere: retry as v5 (refine / bootstrap from the running solution)
                 return self.refine_astrometry(
-                    stars, alt, az, vmag, disk_c, moon, scan=False
+                    stars, alt, az, vmag, disk_c, moon, scan=False, offsets=offsets
                 )
             return self.p.copy(), n, rms, "failed"
         if (
@@ -508,7 +522,14 @@ class Reducer:
         # --- astrometry + catalog match
         alt, az = self.catalog_altaz(t)
         p, n_ast, rms, mode = self.refine_astrometry(
-            stars, alt, az, self.bsc.Vmag.values, disk_c, moon=(moon_alt, moon_az)
+            stars,
+            alt,
+            az,
+            self.bsc.Vmag.values,
+            disk_c,
+            moon=(moon_alt, moon_az),
+            offsets=optics(cam_unit) != optics(self.unit)
+            and optics(cam_unit) not in self.unit_sols,
         )
         flip = self.flip if mode != "failed" else self.flip
         rec.update(
@@ -766,18 +787,73 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
         fr = fr.iloc[:: max(1, len(fr) // limit)]
     jobs = [(r.cr2_uri, int(r.seq), int(day_obs)) for r in fr.itertuples()]
     t0 = time.time()
-    recs, cats, mats, strs, maps = [], [], [], [], []
     eph = night_ephemeris(day_obs)
-    with ProcessPoolExecutor(
-        workers, initializer=_init, initargs=(sol, eph, unit_sols)
-    ) as ex:
-        for rec, cat, m, s, mp in ex.map(_work, jobs, chunksize=4):
-            recs.append(rec)
-            if rec.get("reduced"):
-                cats.append(cat)
-                mats.append(m)
-                strs.append(s)
-                maps.append(mp)
+
+    def solve(jobs, unit_sols):
+        with ProcessPoolExecutor(
+            workers, initializer=_init, initargs=(sol, eph, unit_sols)
+        ) as ex:
+            return list(ex.map(_work, jobs, chunksize=4))
+
+    res = solve(jobs, unit_sols)
+    # A unit with no seed of its own (first night of a new body or lens: R6 Mark III, 2026-12-12) is bootstrapped
+    # frame by frame, and a frame that fails keeps its worker's running solution -- possibly the previous unit's
+    # geometry, which puts the catalogue in the wrong place and reads as cloud. Seed each such unit from its
+    # best-solved frame and reduce its frames again, so the whole night uses that unit's own geometry.
+    unit_sols = dict(unit_sols or {})
+    seeded = set(unit_sols) | {optics(sol.get("unit"))}
+    new = {}
+    for rec, *_, mp in res:
+        u = rec.get("unit")
+        if not (rec.get("reduced") and isinstance(u, str)) or optics(u) in seeded:
+            continue
+        if rec["ast_mode"] == "failed" or not (
+            rec["ast_n"] >= 40 and rec["ast_rms_px"] < 1.5
+        ):
+            continue
+        if optics(u) not in new or rec["ast_n"] > new[optics(u)][0]["ast_n"]:
+            new[optics(u)] = (rec, mp)
+    if new:
+        for k, (rec, mp) in new.items():
+            p = mp["p"]
+            unit_sols[k] = dict(
+                sol,
+                cx=float(p[0]),
+                cy=float(p[1]),
+                rot_vec=[float(v) for v in p[2:5]],
+                f_px_per_rad=float(p[5]),
+                k1=float(p[6]),
+                k2=float(p[7]),
+                flip=int(rec["ast_flip"]),
+                disk_R_px=(
+                    float(rec["disk_R"])
+                    if np.isfinite(rec["disk_R"])
+                    else sol["disk_R_px"]
+                ),
+                unit=rec["unit"],
+            )
+            print(
+                f"{day_obs}: new unit {rec['unit']} seeded from seq {rec['seq']} "
+                f"({rec['ast_n']:.0f} stars, {rec['ast_rms_px']:.2f} px); reducing its frames again",
+                flush=True,
+            )
+        redo = [
+            i
+            for i, (rec, *_) in enumerate(res)
+            if rec.get("reduced")
+            and isinstance(rec.get("unit"), str)
+            and optics(rec["unit"]) in new
+        ]
+        for i, r in zip(redo, solve([jobs[i] for i in redo], unit_sols)):
+            res[i] = r
+    recs, cats, mats, strs, maps = [], [], [], [], []
+    for rec, cat, m, s, mp in res:
+        recs.append(rec)
+        if rec.get("reduced"):
+            cats.append(cat)
+            mats.append(m)
+            strs.append(s)
+            maps.append(mp)
     frames = pd.DataFrame(recs).sort_values("seq")
     nred = int(frames.reduced.sum())
     print(
@@ -842,6 +918,16 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                 & (frames.ast_mode == "refine")
                 & (frames.ast_n >= 40)
                 & (frames.ast_rms_px < 0.8)
+            ]
+        if not len(good) and new:
+            # first night of a new unit: the only other seed for the next night is the previous unit's geometry,
+            # so keep this unit's solution at the running-solution standard (>= 40 stars, < 1.2 px)
+            good = frames[
+                frames.reduced
+                & (frames.ast_mode == "refine")
+                & (frames.ast_n >= 40)
+                & (frames.ast_rms_px < 1.2)
+                & frames.unit.map(lambda u: isinstance(u, str) and optics(u) in new)
             ]
         if len(good):
             # a swap night has two units: store the solution of the unit with the most solved frames
