@@ -7,10 +7,18 @@ from allsky_paths import ALLSKY_OUT
 # Service visits that changed focus without a body/lens swap: a new stint starts on that night.
 # 2026-10-16 (daytime, between 12:00 and 17:00 UTC): 8323/0552 refocused and zoom reset to the 8 mm end
 # (star FWHM 2.6 -> 1.4 px, plate scale 848 -> 752 px/rad).
-BREAKS = {"8323/0552": (20261016,)}
+# 2026-12-13 02:36 UTC (night 20261212): the R6 Mark III 1728/0165 came up defocused (FWHM 4.4 px) and was refocused
+# one step back from the infinity stop (1.39 px). The night is mixed, so the sharp stint starts the next night.
+BREAKS = {"8323/0552": (20261016,), "1728/0165": (20261213,)}
 # Clear-sky reference for a stint too young for its own table (cloud_metric.table_for): a stint with the same
-# focus and plate scale. 9118/0165 in 2022-02..05: FWHM 1.4 px, f 750 px/rad, same lens model at 8 mm, f/4.
-PROXY = {"8323/0552@20261016": "9118/0165@20220223"}
+# focus and plate scale. 9118/0165 in 2022-02..05: FWHM 1.4 px, f 750 px/rad, same lens (7520000165) at 8 mm, f/4.
+# 1728/0165 (R6 Mark III + the same lens): 1.39 px, f 787 px/rad. 1728/0165@20261212 is the one mixed night, sharp
+# from 02:37 UTC; without a proxy it would fall back to a 5D lens epoch by disk radius (1125 px -> 9mm-a, soft).
+PROXY = {
+    "8323/0552@20261016": "9118/0165@20220223",
+    "1728/0165@20261212": "9118/0165@20220223",
+    "1728/0165@20261213": "9118/0165@20220223",
+}
 
 
 def optics(unit):
