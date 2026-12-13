@@ -14,7 +14,7 @@ from concurrent.futures import ProcessPoolExecutor
 from scipy.optimize import least_squares
 
 import allsky_reduce as R
-from allsky_raw import read_tags, black_level
+from allsky_raw import read_tags, black_level, linear_limit
 
 P = R.OUT
 yy, xx = np.mgrid[-7:8, -7:8]
@@ -43,7 +43,10 @@ def one(args):
     red = R.Reducer.__new__(R.Reducer)  # only fetch() is needed
     red._s3 = None
     raw = red.fetch(r["uri"])
-    black = black_level(read_tags(raw))
+    tags = read_tags(raw)
+    black = black_level(tags)
+    # saturated core: the model's linear limit (R6 Mark III 12735), at most the 16000 used for the 5D since v1
+    sat = min(16000.0, linear_limit(tags)) - black
     g = (
         rawpy.imread(io.BytesIO(raw)).raw_image_visible[0::2, 1::2].astype(np.float32)
         - black
@@ -61,7 +64,7 @@ def one(args):
         cut = g[iy - 7 : iy + 8, ix - 7 : ix + 8] - np.median(
             g[iy - 15 : iy + 16, ix - 15 : ix + 16]
         )
-        if cut.max() < 40 or cut.max() > 16000 - black:
+        if cut.max() < 40 or cut.max() > sat:
             continue
         j = np.unravel_index(cut.argmax(), cut.shape)
 

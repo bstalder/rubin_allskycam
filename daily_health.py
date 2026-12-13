@@ -93,9 +93,14 @@ def night_row(day, un):
     js = OUT / "calib" / "astrometry" / f"{day}.json"
     if js.exists():
         j = json.load(open(js))
+        rv = j.get("rot_vec")
         row |= {
             "f_px": round(j["f_px_per_rad"], 1),
-            "tilt_deg": round(j["optical_axis_tilt_deg"], 2),
+            # from the stored rotation (as the frames' ast_tilt_deg): until 2026-12-13 the file's optical_axis_tilt_deg
+            # was the bootstrap seed's on every night
+            "tilt_deg": (
+                round(float(np.degrees(np.hypot(rv[0], rv[1]))), 2) if rv else np.nan
+            ),
             "cx": round(j["cx"], 1),
             "cy": round(j["cy"], 1),
         }
@@ -132,9 +137,8 @@ def last_value(records, key):
 def main(days):
     un = pd.read_parquet(OUT / "index" / "unit_nights.parquet")
     hist = pd.read_csv(TSV, sep="\t") if TSV.exists() else pd.DataFrame()
-    prev = hist.sort_values("day_obs").iloc[-1].to_dict() if len(hist) else {}
-    if (
-        not prev
+    if not len(
+        hist
     ):  # first run: a reference row for the night before the first requested night
         earlier = sorted(
             int(p.stem)
@@ -142,11 +146,16 @@ def main(days):
             if int(p.stem) < min(days)
         )
         if earlier:
-            prev, _ = night_row(earlier[-1], un)
-            prev["flags"] = "reference"
-            hist = pd.DataFrame([prev])
+            first, _ = night_row(earlier[-1], un)
+            first["flags"] = "reference"
+            hist = pd.DataFrame([first])
+    # rows by night: the stored ones, replaced by this run's as it goes. A night is compared only with earlier nights,
+    # so re-checking one after late uploads never compares it with its own old row or with a later night.
+    known = {int(r["day_obs"]): r for r in hist.to_dict("records")} if len(hist) else {}
     rows = []
     for day in sorted(days):
+        before = [known[d] for d in sorted(known) if d < day]
+        prev = before[-1] if before else {}
         row, swapped = night_row(day, un)
         flags = [] if not row.get("flags") else [row["flags"]]
         if swapped or (
@@ -157,7 +166,7 @@ def main(days):
             flags.append("NOFRAMES")
         if np.isfinite(row.get("starry_failed", np.nan)) and row["starry_failed"] > 0.1:
             flags.append("ASTROM")
-        ref = lambda k: last_value(hist.to_dict("records") + rows, k)
+        ref = lambda k: last_value(before, k)
         if (
             np.isfinite(row.get("f_px", np.nan))
             and np.isfinite(ref("f_px"))
@@ -185,7 +194,7 @@ def main(days):
             flags.append("FOCUS")
         row["flags"] = ",".join(dict.fromkeys(flags))
         rows.append(row)
-        prev = row
+        known[day] = row
     new = pd.DataFrame(rows)
     allrows = pd.concat([hist, new], ignore_index=True) if len(hist) else new
     allrows = allrows.drop_duplicates("day_obs", keep="last").sort_values("day_obs")

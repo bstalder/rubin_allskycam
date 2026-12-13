@@ -95,13 +95,14 @@ $PYTHON -E build_frame_index.py 2>&1 | grep -vi warn | tail -1
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail "build_frame_index.py"
 
 # ---- 2. which nights ----
-pending() {  # print the nights reduced but not finalized
+pending() {  # print the completed nights reduced but not finalized (a night in progress may have frames from follow_night.sh)
     $PYTHON -E - "$FINALIZED" <<'PY'
-import glob, os, sys
+import datetime as dt, glob, os, sys
 out = os.environ["ALLSKY_OUT"]
+cur = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=12)).strftime("%Y%m%d"))  # day_obs in progress
 done = {int(x) for x in open(sys.argv[1]).read().split()} if os.path.exists(sys.argv[1]) else set()
 red = {int(os.path.basename(f)[:8]) for f in glob.glob(f"{out}/frames/*.parquet")}
-print(" ".join(str(d) for d in sorted(red - done)))
+print(" ".join(str(d) for d in sorted(red - done) if d < cur))
 PY
 }
 $PYTHON -E - "$L_RED" "$L_FORCE" "$FINALIZED" <<'PY' || fail "night selection"
@@ -124,12 +125,15 @@ week = int((dt.datetime.strptime(str(cur), "%Y%m%d") - dt.timedelta(days=7)).str
 force = []
 for d in done_:
     if d in reduced and d >= week:
-        n_red = len(pd.read_parquet(f"{out}/frames/{d}.parquet", columns=["seq"]))
-        if ni.loc[d, "n_cr2"] > n_red:
+        # frames whose fetch or decode failed are 'error: ...' rows: count them as missing so the night is retried
+        # (daylight and short-exposure skips are intentional and count as done)
+        fr = pd.read_parquet(f"{out}/frames/{d}.parquet")
+        n_err = int(fr.skip_reason.astype(str).str.startswith("error").sum()) if "skip_reason" in fr else 0
+        if ni.loc[d, "n_cr2"] > len(fr) - n_err:
             force.append(d)
 open(l_red, "w").write("".join(f"{d}\n" for d in new))
 open(l_force, "w").write("".join(f"{d}\n" for d in force))
-print(f"night in progress {cur}; to reduce: {new or 'none'}; to re-reduce (frames grew): {force or 'none'}")
+print(f"night in progress {cur}; to reduce: {new or 'none'}; to re-reduce (frames grew or failed): {force or 'none'}")
 PY
 NEW=$(cat "$L_RED"); FORCE=$(cat "$L_FORCE")
 if [ -n "${DAILY_DRYRUN:-}" ]; then
@@ -149,7 +153,10 @@ if [ -n "$NEW$FORCE" ]; then
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail "allsky_reduce.py"
     fi
     if [ -n "$FORCE" ]; then
-        log "re-reduce (frame count grew) $(echo $FORCE)"
+        # unmark them first: if the re-reduction succeeds but the finalize fails, pending() then retries them next run
+        # (their frame count no longer grows, so they would not be forced again)
+        { grep -vxF -f "$L_FORCE" "$FINALIZED" || true; } > "$FINALIZED.tmp" && mv "$FINALIZED.tmp" "$FINALIZED"
+        log "re-reduce (frame count grew or frames failed) $(echo $FORCE)"
         $PYTHON -E allsky_reduce.py $FORCE --workers 48 --force 2>&1 | grep -v -i "warn\|datetime\|obsgeo"
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail "allsky_reduce.py --force"
     fi

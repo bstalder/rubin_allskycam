@@ -21,15 +21,22 @@ ok() {  # ok <status> <step>: stop on a failed python step (the | grep | tail pi
 }
 stage_check() {  # stage_check <dir> <ext> <exit status of the python step>
     [ "$3" -eq 0 ] || { echo "$1: python step failed (status $3); live $1/ left unchanged" >&2; exit 1; }
-    local n_new n_old
-    n_new=$(find "$OUT/$1.new" -name "*.$2" | wc -l)
-    n_old=$(find "$OUT/$1" -name "*.$2" 2>/dev/null | wc -l)
-    [ "$n_new" -ge "$n_old" ] || { echo "$1.new has $n_new files < $n_old live: not swapped" >&2; exit 1; }
+    # every live file needs a staged successor: a file-count check let a missing night hide behind a new one, and
+    # the swap then deleted that night's live products
+    local missing
+    missing=$(comm -23 <(find "$OUT/$1" -name "*.$2" -printf "%P\n" 2>/dev/null | sort) \
+                       <(find "$OUT/$1.new" -name "*.$2" -printf "%P\n" 2>/dev/null | sort))
+    [ -z "$missing" ] || { echo "$1.new lacks $(echo "$missing" | wc -l) live file(s) ($(echo $missing | cut -c1-120)): not swapped" >&2; exit 1; }
 }
-swap_in() {  # swap_in <dir>: replace $OUT/<dir> by $OUT/<dir>.new
+swap_in() {  # swap_in <dir>: replace $OUT/<dir> by $OUT/<dir>.new; if the second move fails, put the live one back
     rm -rf "$OUT/$1.old"
-    [ -d "$OUT/$1" ] && mv "$OUT/$1" "$OUT/$1.old"
-    mv "$OUT/$1.new" "$OUT/$1"
+    if [ -d "$OUT/$1" ]; then
+        mv "$OUT/$1" "$OUT/$1.old" || { echo "$1: could not move the live dir aside; not swapped" >&2; exit 1; }
+    fi
+    if ! mv "$OUT/$1.new" "$OUT/$1"; then
+        [ -d "$OUT/$1.old" ] && mv "$OUT/$1.old" "$OUT/$1"
+        echo "$1: could not install $1.new; live $1/ restored" >&2; exit 1
+    fi
     rm -rf "$OUT/$1.old"
 }
 for d in $(cat "$LIST"); do rm -f $OUT/frames_regated/$d.parquet; done

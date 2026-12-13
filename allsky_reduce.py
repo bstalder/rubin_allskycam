@@ -962,6 +962,9 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                 if np.isfinite(good.disk_R).any()
                 else sol["disk_R_px"]
             )
+            th = (
+                np.pi / 2
+            )  # derived fields, as in the bootstrap solution (until 2026-12-13 they were copied from the seed)
             json.dump(
                 dict(
                     sol,
@@ -971,6 +974,9 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                     f_px_per_rad=float(p[5]),
                     k1=float(p[6]),
                     k2=float(p[7]),
+                    optical_axis_tilt_deg=float(np.degrees(np.hypot(p[2], p[3]))),
+                    zenith_px_scale_arcmin=float(np.degrees(1 / p[5]) * 60),
+                    horizon_r_px=float(p[5] * th * (1 + p[6] * th**2 + p[7] * th**4)),
                     flip=int(best.ast_flip),
                     disk_R_px=dR,
                     frame=best.uri,
