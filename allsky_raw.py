@@ -15,10 +15,27 @@ import struct
 
 RAW_EXTS = ("cr2", "cr3")
 # Black level (ADU) of the green plane by EXIF model. 5D Mk IV: the value used since v1 (LibRaw reports 2047/2048).
-# R6 Mark III: median of the masked margins of 2026-12-12 seq 115 (2048 in all four Bayer planes, rms 7.2-7.6 ADU).
+# R6 Mark III: median of the masked margins of 2026-12-12 seq 115 (2048 in all four Bayer planes, rms 7.2-7.6 ADU);
+# the 2026-12-13 ISO 100-6400 photon-transfer pairs read 512 at ISO 100-200 and 2048 from ISO 400 up.
 BLACK_BY_MODEL = {"Canon EOS 5D Mark IV": 2049.0, "Canon EOS R6 Mark III": 2048.0}
+# model: (highest ISO, black level at and below it)
+BLACK_LOW_ISO = {"Canon EOS R6 Mark III": (200, 512.0)}
 BLACK_DEFAULT = 2049.0
-WHITE = 16383.0  # 14-bit on both bodies
+WHITE = 16383.0  # 14-bit raw maximum on both bodies
+# Top of the linear range (raw ADU) by EXIF model, for saturation flags. R6 Mark III: the CR3 metadata's
+# LinearityUpperMargin, 12735, well below the 14-bit maximum. The 5D Mk IV keeps the 14-bit maximum used since v1.
+LINEAR_BY_MODEL = {"Canon EOS R6 Mark III": 12735.0}
+
+
+def _model(tags):
+    return str(tags.get("Image Model", "")).strip()
+
+
+def _iso(tags):
+    try:
+        return int(str(tags.get("EXIF ISOSpeedRatings", "0")).split()[0])
+    except (ValueError, IndexError):
+        return 0
 
 
 def is_cr3(buf):
@@ -32,7 +49,16 @@ def raw_ext(name):
 
 
 def black_level(tags):
-    return BLACK_BY_MODEL.get(str(tags.get("Image Model", "")).strip(), BLACK_DEFAULT)
+    model = _model(tags)
+    low = BLACK_LOW_ISO.get(model)
+    if low and 0 < _iso(tags) <= low[0]:
+        return low[1]
+    return BLACK_BY_MODEL.get(model, BLACK_DEFAULT)
+
+
+def linear_limit(tags):
+    """Highest raw value (ADU, black included) still on the linear response, for saturation flags."""
+    return LINEAR_BY_MODEL.get(_model(tags), WHITE)
 
 
 def _cr3_boxes(buf, names=(b"CMT1", b"CMT2", b"CMT3")):

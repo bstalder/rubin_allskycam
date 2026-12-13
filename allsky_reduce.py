@@ -40,7 +40,7 @@ import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
 from allsky_units import optics
-from allsky_raw import read_tags, black_level, WHITE
+from allsky_raw import read_tags, black_level, linear_limit
 
 warnings.filterwarnings("ignore")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -404,6 +404,7 @@ class Reducer:
         t_fetch = time.time() - t0
         tags = read_tags(raw_bytes)
         black = black_level(tags)
+        white = linear_limit(tags)
         dto = str(tags["EXIF DateTimeOriginal"])
         cam_unit = unit_key(
             tags.get("EXIF BodySerialNumber"),
@@ -478,7 +479,7 @@ class Reducer:
         rec.update(
             sky_median_adu_s=float(np.median(g[inside]) / exptime),
             noise_adu=float(std),
-            sat_frac=float((g[inside] > WHITE - black - 50).mean()),
+            sat_frac=float((g[inside] > white - black - 50).mean()),
         )
         # --- detections
         # locally adaptive threshold: noise map from 8x8 blocks (moon glare, Milky Way), floored at 0.6*global
