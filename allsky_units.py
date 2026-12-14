@@ -32,6 +32,31 @@ LENS_CAL = {
 }
 
 
+# Constants measured for the 5D Mark IV stints on 2026-12-14 (fit_lens_cal.py; README, "Lens constants of the 5D
+# stints"). NOT applied: LENS_CAL is what the reduction reads. They are recorded for the next full re-reduction, since
+# applying them changes the 2021-2026 products. Key: stint (stint_keys); value: (k2, (t1, t2), nights fitted).
+# The tilt changes at every re-mount of the same body + lens, so LENS_CAL will need this stint key as well before
+# these are used, or before the R6 Mark III is next re-mounted.
+LENS_CAL_5D_MEASURED = {
+    "9118/0552@20210710": (
+        0.00252,
+        (-0.00234, 0.00013),
+        4,
+    ),  # from 2021-08-28; 2021-07-10 (8 mm) differs
+    "9118/0165@20220223": (0.00274, (-0.00100, 0.00029), 5),
+    "8323/0552@20220520": (0.00262, (-0.00110, 0.00014), 8),
+    "9127/0545@20230214": (
+        0.00273,
+        (-0.00208, 0.00028),
+        4,
+    ),  # to 2023-09-12; 2023-11-16 differs
+    "8323/0552@20231118": (0.00260, (-0.00139, -0.00002), 7),
+    "9118/0165@20251204": (0.00294, (-0.00189, 0.00008), 8),
+    "8323/0552@20261010": (0.00256, (-0.00052, 0.00029), 1),
+    "8323/0552@20261016": (0.00221, (-0.00057, 0.00050), 3),
+}
+
+
 def optics(unit):
     """Body/lens part of a unit label ('8323/0552/8' -> '8323/0552'). EXIF FocalLength is the zoom reading rounded to
     1 mm and flips between 8 and 9 on the same mount (2026-10-12), so seeds and completeness tables ignore it.
