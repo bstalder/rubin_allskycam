@@ -23,8 +23,13 @@ from allsky_reduce import MOON_EXCL_DEG, angsep
 
 warnings.filterwarnings("ignore")
 OUT = ALLSKY_OUT
-(OUT / "deep_cloud").mkdir(exist_ok=True)
-(OUT / "deep_cloud_pix").mkdir(exist_ok=True)
+# Output directories. finalize_*.sh set ALLSKY_STAGE=.new so the full recompute is built into deep_cloud.new/ + deep_cloud_pix.new/
+# and swapped in when complete: readers never see a half-empty deep_cloud/.
+STAGE = os.environ.get("ALLSKY_STAGE", "")
+CLOUD_DIR = OUT / f"deep_cloud{STAGE}"
+CLOUD_PIX_DIR = OUT / f"deep_cloud_pix{STAGE}"
+CLOUD_DIR.mkdir(exist_ok=True)
+CLOUD_PIX_DIR.mkdir(exist_ok=True)
 TAB = pd.read_parquet(OUT / "calib" / "clear_sky_completeness_deep.parquet")
 EPOCH_EDGES = [0, 1100, 1180, 1270, 1400]
 EPOCH_NAMES = ["8mm", "9mm-a", "9mm-b", "10mm"]
@@ -130,7 +135,7 @@ def shifted(P, v, ab, sb):
 
 
 def one(day_obs):
-    dst = OUT / "deep_cloud" / f"{day_obs}.parquet"
+    dst = CLOUD_DIR / f"{day_obs}.parquet"
     if dst.exists():
         return day_obs, 0
     try:
@@ -237,7 +242,7 @@ def _one(day_obs, dst):
     out["n_cells16"] = np.isfinite(cp16).sum(axis=1)
     out.to_parquet(dst)
     np.savez_compressed(
-        OUT / "deep_cloud_pix" / f"{day_obs}.npz",
+        CLOUD_PIX_DIR / f"{day_obs}.npz",
         seq=fr.seq.values,
         cloud_idx_pix8=cp8,
         cloud_idx_pix16=cp16,
@@ -252,10 +257,18 @@ if __name__ == "__main__":
     )
     if len(sys.argv) > 1:
         nights = [int(x) for x in sys.argv[1:]]
+    bad = []
     with ProcessPoolExecutor(32) as ex:
         for i, (d, n) in enumerate(ex.map(one, nights, chunksize=4)):
             if n == -1:
-                print("skip (locked)", d, flush=True)
+                print("skip (locked or read error)", d, flush=True)
+                bad.append(d)
             if i % 200 == 0:
                 print(i, d, n, flush=True)
-    print("done", len(nights))
+    print(
+        "done",
+        len(nights),
+        f"({len(bad)} skipped: locked or read error)" if bad else "",
+    )
+    if bad and os.environ.get("ALLSKY_STRICT") == "1":  # set by daily_catchup.sbatch
+        sys.exit(f"{len(bad)} nights unreadable or locked ({bad[:5]}...)")

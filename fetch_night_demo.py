@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Fetch one night's raw allskycam frames (4x-binned green plane) and ALL DREAM cloud_sys maps (rotated to horizon coords)
 for the side-by-side allskycam / DREAM figures and movie. Writes under OUT/demo/<day_obs>/:
-  cam_bin4/<seq>.npy      float32 [563, 843] green plane (ADU above black), 4x4 mean-binned
+  cam_bin4/<seq>.npy      float32 [563, 843] (5D Mk IV; [580, 869] R6 Mark III) green plane (ADU above black), 4x4 binned
   cam_full/<seq>.npy      full-res green plane for the seqs listed with --full
   dream_all.npz           mjd[n], ext[n,12288] NSIDE-32 RING horizon (theta=zenith angle, phi=az), nan = not visible
 Usage: fetch_night_demo.py 20250919 --full 266 296 --workers 24
 """
+
 import os, sys, io, argparse, pathlib, warnings, numpy as np, pandas as pd, h5py
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 warnings.filterwarnings("ignore")
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from allsky_reduce import BLACK
+from allsky_raw import read_tags, black_level
 from allsky_paths import ALLSKY_OUT, s3_client
 
 OUT = ALLSKY_OUT
@@ -34,10 +35,9 @@ def cam_one(args):
         raw = buf.getvalue()
     else:
         raw = open(uri, "rb").read()
-    g = (
-        rawpy.imread(io.BytesIO(raw)).raw_image_visible[0::2, 1::2].astype(np.float32)
-        - BLACK
-    )
+    g = rawpy.imread(io.BytesIO(raw)).raw_image_visible[0::2, 1::2].astype(
+        np.float32
+    ) - black_level(read_tags(raw))
     ny, nx = (g.shape[0] // 4) * 4, (g.shape[1] // 4) * 4
     np.save(
         dst4,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focus check: Gaussian FWHM of bright BSC stars in raw CR2 cutouts of reduced frames.
+"""Focus check: Gaussian FWHM of bright BSC stars in raw CR2/CR3 cutouts of reduced frames.
 
 Stars: V < 3.5, detected, alt > 15 deg, > 25 deg from the moon. Fit: 2-D elliptical Gaussian on a 15x15 green-plane
 cutout minus the local median sky (31x31). FWHM = 2.355 sqrt(sigma_x sigma_y) in green-plane px.
@@ -8,14 +8,15 @@ Usage: focus_check.py out.parquet DAY_OBS:SEL [DAY_OBS:SEL ...]
         utc<HH:MM>-<HH:MM>[/N]     solved frames in that UTC window, N evenly spaced (default 8)
 Prints the median FWHM per input and altitude zone; per-star rows go to out.parquet.
 """
+
 import sys, io, numpy as np, pandas as pd, rawpy, h5py
 from concurrent.futures import ProcessPoolExecutor
 from scipy.optimize import least_squares
 
 import allsky_reduce as R
+from allsky_raw import read_tags, black_level, linear_limit
 
 P = R.OUT
-NY, NX = 2251, 3372
 yy, xx = np.mgrid[-7:8, -7:8]
 
 
@@ -41,12 +42,16 @@ def one(args):
     day, label, r = args
     red = R.Reducer.__new__(R.Reducer)  # only fetch() is needed
     red._s3 = None
+    raw = red.fetch(r["uri"])
+    tags = read_tags(raw)
+    black = black_level(tags)
+    # saturated core: the model's linear limit (R6 Mark III 12735), at most the 16000 used for the 5D since v1
+    sat = min(16000.0, linear_limit(tags)) - black
     g = (
-        rawpy.imread(io.BytesIO(red.fetch(r["uri"])))
-        .raw_image_visible[0::2, 1::2]
-        .astype(np.float32)
-        - R.BLACK
+        rawpy.imread(io.BytesIO(raw)).raw_image_visible[0::2, 1::2].astype(np.float32)
+        - black
     )
+    NY, NX = g.shape  # 2251 x 3372 (5D Mk IV) or 2320 x 3479 (R6 Mark III)
     mp = pd.read_parquet(
         P / "matches" / f"{day}.parquet", filters=[("seq", "==", int(r["seq"]))]
     )
@@ -59,7 +64,7 @@ def one(args):
         cut = g[iy - 7 : iy + 8, ix - 7 : ix + 8] - np.median(
             g[iy - 15 : iy + 16, ix - 15 : ix + 16]
         )
-        if cut.max() < 40 or cut.max() > 16000 - R.BLACK:
+        if cut.max() < 40 or cut.max() > sat:
             continue
         j = np.unravel_index(cut.argmax(), cut.shape)
 

@@ -24,7 +24,7 @@ top 35 % of that month's / epoch's frames (fd4_far is nearly moon-independent so
 The Scheduler OPERATIONAL flag (`oper`) is attached when the ROSP-11 cache is present but does not select the reference.
 Output: calib/clear_sky_completeness_v2.parquet with columns epoch, Vlo..sky_hi, n_det, n, p_det.
 """
-import glob, os, pathlib, warnings, numpy as np, pandas as pd, h5py, healpy as hp, time
+import glob, os, sys, pathlib, warnings, numpy as np, pandas as pd, h5py, healpy as hp, time
 from allsky_paths import ALLSKY_OUT, SYSTEM_PERFORMANCE_DATA_DIR
 from allsky_units import optics, stint_keys
 
@@ -122,6 +122,8 @@ for ym in sorted(fr.ym.unique()):
 shape = (len(KEYS), len(VB) - 1, len(AB) - 1, len(SB) - 1)
 n_det = np.zeros(shape, np.int64)
 n_all = np.zeros(shape, np.int64)
+# ALLSKY_STRICT=1 (daily_catchup.sbatch): a night that cannot be read (e.g. weka 'Remote I/O error') fails the step instead of being skipped
+SKIPPED = []
 t0 = time.time()
 R = fr[ref_epoch | ref_month | ref_unit]
 for k, ((d, ep, ym, un), grp) in enumerate(
@@ -152,8 +154,9 @@ for k, ((d, ep, ym, un), grp) in enumerate(
         with h5py.File(OUT / "maps" / f"{d}.h5") as h:
             seqs = h["seq"][:]
             sky = h["sky"][:]
-    except (BlockingIOError, OSError):
-        print("skip (locked)", d, flush=True)
+    except (BlockingIOError, OSError) as e:
+        print("skip (locked or read error)", d, repr(e)[:80], flush=True)
+        SKIPPED.append(d)
         continue
     pos = {s: i for i, s in enumerate(seqs)}
     si = m.seq.map(pos)
@@ -209,6 +212,8 @@ rows = [
 ]
 tab = pd.DataFrame(rows)
 tab["p_det"] = tab.n_det / tab.n
+if SKIPPED and os.environ.get("ALLSKY_STRICT") == "1":
+    sys.exit(f"{len(SKIPPED)} nights unreadable ({SKIPPED[:5]}...): model NOT written")
 tab.to_parquet(OUT / "calib" / "clear_sky_completeness_v2.parquet")
 tab.to_csv(OUT / "calib" / "clear_sky_completeness_v2.csv", index=False)
 print("saved", tab.shape, "samples", int(tab.n.sum()))
