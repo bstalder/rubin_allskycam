@@ -338,7 +338,7 @@ class Reducer:
         A, Z = alt[bright], az[bright]
         nb = int(bright.sum())
         if nb < 15 or len(stars) < 20:
-            return p, 0, np.nan, "failed"
+            return p, 0, np.nan, "failed", flip
         good = (
             stars[(stars[:, 4] > 0.2)] if stars.shape[1] > 4 else stars
         )  # drop diffuse glare/nebulosity detections
