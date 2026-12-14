@@ -40,7 +40,7 @@ import os, sys, io, json, time, argparse, pathlib, warnings, traceback
 import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
-from allsky_units import optics
+from allsky_units import optics, LENS_CAL
 from allsky_raw import read_tags, black_level, linear_limit, star_sat_level
 
 warnings.filterwarnings("ignore")
@@ -60,7 +60,7 @@ BLACK = 2049.0  # 5D Mk IV; the reducer takes each frame's black level from alls
 MOON_EXCL_DEG = 25.0  # catalog stars closer than this to the moon are excluded from astrometry and completeness
 MATCH_MAX = 6000  # match against (up to) this many sharp detections, brightest first
 SITE = dict(lat=-30.2446, lon=-70.7494, height=2663.0)
-PIPE_VERSION = 7
+PIPE_VERSION = 8
 # DAOStarFinder shape cuts. v1-v4 used sharpness 0.1-1.2, roundness +-0.8, which rejects the soft, elongated off-axis
 # PSFs of the defocused configurations (FWHM 2.6-3.5 px): V<5 clear-sky completeness 0.67-0.84 there, 0.53-0.72 at
 # alt 20-30 deg. These cuts give 0.90-1.00 in every configuration for +0.005-0.014 chance matches (2026-10-10 test).
@@ -97,15 +97,60 @@ def angsep(alt, az, alt0, az0):
     )
 
 
+def _tilt(p):
+    """Sensor tilt (t1, t2) of a solution vector, or None: p is 8 numbers (cx, cy, rot_vec, f, k1, k2), or 10 with
+    the tilt of a calibrated unit (allsky_units.LENS_CAL) appended."""
+    if len(p) >= 10 and (p[8] != 0 or p[9] != 0):
+        return float(p[8]), float(p[9])
+    return None
+
+
+def p_from_sol(s):
+    """Solution vector of a seed / night solution dict (always 10 numbers; the tilt is 0, 0 unless calibrated)."""
+    return np.array(
+        [
+            s["cx"],
+            s["cy"],
+            *s["rot_vec"],
+            s["f_px_per_rad"],
+            s["k1"],
+            s["k2"],
+            *s.get("sensor_tilt", (0.0, 0.0)),
+        ],
+        dtype=float,
+    )
+
+
+def apply_lens_cal(sol):
+    """Seed with its unit's lens calibration (allsky_units.LENS_CAL) laid over it; other units are returned as is.
+
+    k2 and the sensor tilt always come from the calibration. A seed fitted without it (no 'lens_cal' mark, e.g. the
+    night solution of an earlier pipeline version) also takes the calibration's f and k1, which go with that k2.
+    """
+    cal = LENS_CAL.get(optics(sol.get("unit")))
+    if cal is None:
+        return sol
+    s = dict(sol, k2=cal["k2"], sensor_tilt=list(cal["tilt"]))
+    if not sol.get("lens_cal"):
+        s.update(f_px_per_rad=cal["f"], k1=cal["k1"])
+    s["lens_cal"] = True
+    return s
+
+
 def project(p, alt, az, flip):
     from scipy.spatial.transform import Rotation
 
-    cx, cy, rx, ry, rz, f, k1, k2 = p
+    cx, cy, rx, ry, rz, f, k1, k2 = p[:8]
     v = Rotation.from_rotvec([rx, ry, rz]).apply(unit(alt, az))
     th = np.arccos(np.clip(v[:, 2], -1, 1))
     phi = np.arctan2(v[:, 1], v[:, 0])
     rr = f * th * (1 + k1 * th**2 + k2 * th**4)
-    return cx + rr * np.cos(phi) * flip, cy + rr * np.sin(phi)
+    t = _tilt(p)
+    if t is None:
+        return cx + rr * np.cos(phi) * flip, cy + rr * np.sin(phi)
+    X, Y = rr * np.cos(phi), rr * np.sin(phi)
+    den = 1 + (t[0] * X + t[1] * Y) / f
+    return cx + X / den * flip, cy + Y / den
 
 
 def axis_tilt_deg(rot_vec):
@@ -125,8 +170,12 @@ def deproject(p, x, y, flip):
     """Pixel -> (alt, az) by inverting the radial polynomial numerically (vectorised Newton)."""
     from scipy.spatial.transform import Rotation
 
-    cx, cy, rx, ry, rz, f, k1, k2 = p
+    cx, cy, rx, ry, rz, f, k1, k2 = p[:8]
     dx, dy = (x - cx) * flip, (y - cy)
+    t = _tilt(p)
+    if t is not None:  # exact inverse of the tilt in project()
+        s = 1 / (1 - (t[0] * dx + t[1] * dy) / f)
+        dx, dy = dx * s, dy * s
     rr = np.hypot(dx, dy)
     phi = np.arctan2(dy, dx)
     th = rr / f
@@ -182,16 +231,7 @@ class Reducer:
         import astropy.units as u
 
         self.sol = dict(sol)
-        self.p = np.array(
-            [
-                sol["cx"],
-                sol["cy"],
-                *sol["rot_vec"],
-                sol["f_px_per_rad"],
-                sol["k1"],
-                sol["k2"],
-            ]
-        )
+        self.p = p_from_sol(sol)
         self.flip = sol["flip"]
         self.unit = sol.get("unit")
         self.unit_sols = dict(
@@ -261,9 +301,7 @@ class Reducer:
             return
         s = self.unit_sols[optics(unit)]
         self.sol = dict(s)
-        self.p = np.array(
-            [s["cx"], s["cy"], *s["rot_vec"], s["f_px_per_rad"], s["k1"], s["k2"]]
-        )
+        self.p = p_from_sol(s)
         self.flip = s["flip"]
         self.unit = unit
 
@@ -339,6 +377,12 @@ class Reducer:
             # every lens so far has k1 = -0.036..-0.041 (7 % of the radius at alt 12 deg): start a new unit from the
             # running k1 instead of an undistorted model (a 5D re-mount keeps the v6 start, k1 = 0)
             k1_0 = p[6] if offsets else 0.0
+            # a calibrated unit (LENS_CAL) keeps its constants and k1 through the coarse search; any other frame
+            # starts without them, as before (a new unit must not inherit the previous unit's k2 and tilt)
+            cal = bool(self.sol.get("lens_cal")) and not offsets
+            if cal:
+                k1_0 = p[6]
+            k2_0 = p[7] if cal else 0.0
             for cx0, cy0, fs in seeds:
                 for fl in (1, -1):
                     for rz in np.radians(np.arange(0, 360, 1.5)):
@@ -351,8 +395,10 @@ class Reducer:
                             rz,
                             fs,
                             k1_0,
-                            0.0,
+                            k2_0,
                         )
+                        if not cal:
+                            pp[8:] = 0.0
                         x, y = project(pp, A, Z, fl)
                         dd, _ = tr.query(np.c_[x, y], distance_upper_bound=25)
                         n = np.isfinite(dd).sum()
@@ -834,6 +880,9 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
         ) as ex:
             return list(ex.map(_work, jobs, chunksize=4))
 
+    # lens calibration (allsky_units.LENS_CAL): constants laid over the seeds of calibrated units
+    sol = apply_lens_cal(sol)
+    unit_sols = {k: apply_lens_cal(v) for k, v in (unit_sols or {}).items()}
     res = solve(jobs, unit_sols)
     # A unit with no seed of its own (first night of a new body or lens: R6 Mark III, 2026-12-12) is bootstrapped
     # frame by frame, and a frame that fails keeps its worker's running solution -- possibly the previous unit's
@@ -855,8 +904,12 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
     if new:
         for k, (rec, mp) in new.items():
             p = mp["p"]
+            # the default seed may be another unit's: its calibration does not carry over
+            base = {
+                kk: v for kk, v in sol.items() if kk not in ("sensor_tilt", "lens_cal")
+            }
             unit_sols[k] = dict(
-                sol,
+                base,
                 cx=float(p[0]),
                 cy=float(p[1]),
                 rot_vec=[float(v) for v in p[2:5]],
@@ -871,6 +924,7 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                 ),
                 unit=rec["unit"],
             )
+            unit_sols[k] = apply_lens_cal(unit_sols[k])
             print(
                 f"{day_obs}: new unit {rec['unit']} seeded from seq {rec['seq']} "
                 f"({rec['ast_n']:.0f} stars, {rec['ast_rms_px']:.2f} px); reducing its frames again",
@@ -946,7 +1000,9 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                 compression_opts=4,
                 chunks=(1, *img8.shape[1:]),
             )
-            h.create_dataset("astrometry_p", data=np.stack([mp["p"] for mp in maps]))
+            # 8 numbers per frame, or 10 (with the sensor tilt) when a calibrated unit is in the night
+            P = np.stack([mp["p"] for mp in maps])
+            h.create_dataset("astrometry_p", data=P if P[:, 8:].any() else P[:, :8])
         good = frames[frames.reduced & (frames.ast_n > 100)]
         if not len(good):
             # cloudy night: no frame reaches 100 matches, but a few well-solved frames still pin the geometry
@@ -982,9 +1038,15 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
             th = (
                 np.pi / 2
             )  # derived fields, as in the bootstrap solution (until 2026-12-13 they were copied from the seed)
+            tilt = _tilt(p)
             json.dump(
                 dict(
-                    sol,
+                    {
+                        kk: v
+                        for kk, v in sol.items()
+                        if kk not in ("sensor_tilt", "lens_cal")
+                    },
+                    **(dict(sensor_tilt=list(tilt), lens_cal=True) if tilt else {}),
                     cx=float(p[0]),
                     cy=float(p[1]),
                     rot_vec=[float(v) for v in p[2:5]],

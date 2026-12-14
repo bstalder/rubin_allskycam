@@ -21,6 +21,17 @@ PROXY = {
 }
 
 
+# Lens calibration by body/lens: constants of the fisheye model that one frame cannot constrain, fitted once from clear
+# frames and held fixed in every frame's fit (allsky_reduce.apply_lens_cal). k2: the theta^5 radial term. tilt: sensor
+# tilt (t1, t2) in rad, x' = x / (1 + (t1 x + t2 y) / f). f, k1: start values for a seed fitted without the calibration.
+# A unit that is not listed keeps k2 from its seed and no tilt, so its products do not change.
+# 1728/0165 (R6 Mark III + lens 0165 on the mount adapter): joint fit of 8,070 V < 4 matches in 40 clear frames of
+# 2026-12-14 01:10-02:20 UTC: 0.73 -> 0.20 px rms. The hazy night before gives k2 0.00287 and tilt (0.00014, -0.00187).
+LENS_CAL = {
+    "1728/0165": dict(k2=0.002720, tilt=(0.000352, -0.001717), f=782.75, k1=-0.04691),
+}
+
+
 def optics(unit):
     """Body/lens part of a unit label ('8323/0552/8' -> '8323/0552'). EXIF FocalLength is the zoom reading rounded to
     1 mm and flips between 8 and 9 on the same mount (2026-10-12), so seeds and completeness tables ignore it.
