@@ -40,7 +40,7 @@ import os, sys, io, json, time, argparse, pathlib, warnings, traceback
 import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
-from allsky_units import optics, LENS_CAL
+from allsky_units import optics, LENS_CAL, stint_of, stint_keys
 from allsky_raw import read_tags, black_level, linear_limit, star_sat_level
 
 warnings.filterwarnings("ignore")
@@ -121,15 +121,26 @@ def p_from_sol(s):
     )
 
 
-def apply_lens_cal(sol):
-    """Seed with its unit's lens calibration (allsky_units.LENS_CAL) laid over it; other units are returned as is.
+def apply_lens_cal(sol, day_obs, keys=None):
+    """Seed with the lens calibration of its unit's stint on this night (allsky_units.LENS_CAL) laid over it.
 
     k2 and the sensor tilt always come from the calibration. A seed fitted without it (no 'lens_cal' mark, e.g. the
     night solution of an earlier pipeline version) also takes the calibration's f and k1, which go with that k2.
+    A stint with no calibration gets its seed back as is, unless the seed carries another mounting's calibration:
+    the tilt belongs to that mounting and is dropped (k2, a property of the lens, stays).
     """
-    cal = LENS_CAL.get(optics(sol.get("unit")))
+    opt = optics(sol.get("unit"))
+    stint = stint_of(day_obs, opt, keys) if opt else None
+    cal = LENS_CAL.get(stint)
     if cal is None:
-        return sol
+        if not sol.get("lens_cal"):
+            return sol
+        print(
+            f"{day_obs}: no lens calibration for stint {stint}; the seed's tilt (from an earlier mounting) "
+            f"is dropped. Fit one with fit_lens_cal.py and add it to allsky_units.LENS_CAL.",
+            flush=True,
+        )
+        return {k: v for k, v in sol.items() if k not in ("sensor_tilt", "lens_cal")}
     s = dict(sol, k2=cal["k2"], sensor_tilt=list(cal["tilt"]))
     if not sol.get("lens_cal"):
         s.update(f_px_per_rad=cal["f"], k1=cal["k1"])
@@ -377,7 +388,7 @@ class Reducer:
             # every lens so far has k1 = -0.036..-0.041 (7 % of the radius at alt 12 deg): start a new unit from the
             # running k1 instead of an undistorted model (a 5D re-mount keeps the v6 start, k1 = 0)
             k1_0 = p[6] if offsets else 0.0
-            # a calibrated unit (LENS_CAL) keeps its constants and k1 through the coarse search; any other frame
+            # a calibrated stint (LENS_CAL) keeps its constants and k1 through the coarse search; any other frame
             # starts without them, as before (a new unit must not inherit the previous unit's k2 and tilt)
             cal = bool(self.sol.get("lens_cal")) and not offsets
             if cal:
@@ -880,9 +891,12 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
         ) as ex:
             return list(ex.map(_work, jobs, chunksize=4))
 
-    # lens calibration (allsky_units.LENS_CAL): constants laid over the seeds of calibrated units
-    sol = apply_lens_cal(sol)
-    unit_sols = {k: apply_lens_cal(v) for k, v in (unit_sols or {}).items()}
+    # lens calibration (allsky_units.LENS_CAL): constants laid over the seeds of calibrated stints
+    stints = stint_keys()
+    sol = apply_lens_cal(sol, day_obs, stints)
+    unit_sols = {
+        k: apply_lens_cal(v, day_obs, stints) for k, v in (unit_sols or {}).items()
+    }
     res = solve(jobs, unit_sols)
     # A unit with no seed of its own (first night of a new body or lens: R6 Mark III, 2026-12-12) is bootstrapped
     # frame by frame, and a frame that fails keeps its worker's running solution -- possibly the previous unit's
@@ -924,7 +938,7 @@ def run_night(day_obs, workers, sol, limit=None, force=False, unit_sols=None):
                 ),
                 unit=rec["unit"],
             )
-            unit_sols[k] = apply_lens_cal(unit_sols[k])
+            unit_sols[k] = apply_lens_cal(unit_sols[k], day_obs, stints)
             print(
                 f"{day_obs}: new unit {rec['unit']} seeded from seq {rec['seq']} "
                 f"({rec['ast_n']:.0f} stars, {rec['ast_rms_px']:.2f} px); reducing its frames again",

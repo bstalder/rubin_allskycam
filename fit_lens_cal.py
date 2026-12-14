@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Fit the lens-calibration constants of a camera unit (allsky_units.LENS_CAL) from clear frames of reduced nights.
+"""Fit the lens-calibration constants of a camera stint (allsky_units.LENS_CAL) from clear frames of reduced nights.
 
 The per-frame astrometry (allsky_reduce.refine_astrometry) fits seven numbers: centre, rotation vector, plate scale
 and k1. The theta^5 radial term (k2) and the sensor tilt (t1, t2) are static properties of a lens on a body that one
-frame cannot constrain, so they are fitted here from many frames at once and entered in LENS_CAL by hand.
+frame cannot constrain, so they are fitted here from many frames at once and entered in LENS_CAL by hand, under
+the stint's key: the tilt changes when the same body + lens is re-mounted.
 
 For each night: FRAMES clear dark frames, evenly spaced (sun < -18 deg, solved, frac_det_alt30_V5 > FRAC, moon down
 unless --moon). Stars are those of the per-frame astrometry (V < 4, alt > 12 deg, away from the moon), each paired
