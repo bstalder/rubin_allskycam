@@ -14,6 +14,9 @@ BREAKS = {"8323/0552": (20261016,), "1728/0165": (20261213,)}
 # focus and plate scale. 9118/0165 in 2022-02..05: FWHM 1.4 px, f 750 px/rad, same lens (7520000165) at 8 mm, f/4.
 # 1728/0165 (R6 Mark III + the same lens): 1.39 px, f 787 px/rad. 1728/0165@20261212 is the one mixed night, sharp
 # from 02:37 UTC; without a proxy it would fall back to a 5D lens epoch by disk radius (1125 px -> 9mm-a, soft).
+# 2026-12-14 (daytime, after seq 6): the R6 Mark III was taken out (it could not be put to sleep in the day) and the
+# 5D Mark IV 9127/0545 of 2023 put back. The stint 9127/0545@20261214 starts by itself from the EXIF serials; it has no
+# entry here until its focus is measured on a dark frame (without one: the lens-epoch table for its disk radius).
 PROXY = {
     "8323/0552@20261016": "9118/0165@20220223",
     "1728/0165@20261212": "9118/0165@20220223",
