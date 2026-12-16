@@ -40,7 +40,14 @@ import os, sys, io, json, time, argparse, pathlib, warnings, traceback
 import numpy as np, pandas as pd
 
 from allsky_paths import ALLSKY_OUT, s3_client
-from allsky_units import optics, LENS_CAL, stint_of, stint_keys
+from allsky_units import (
+    optics,
+    LENS_CAL,
+    stint_of,
+    stint_keys,
+    mounting_of,
+    mounting_keys,
+)
 from allsky_raw import read_tags, black_level, linear_limit, star_sat_level
 
 warnings.filterwarnings("ignore")
@@ -60,7 +67,7 @@ BLACK = 2049.0  # 5D Mk IV; the reducer takes each frame's black level from alls
 MOON_EXCL_DEG = 25.0  # catalog stars closer than this to the moon are excluded from astrometry and completeness
 MATCH_MAX = 6000  # match against (up to) this many sharp detections, brightest first
 SITE = dict(lat=-30.2446, lon=-70.7494, height=2663.0)
-PIPE_VERSION = 8
+PIPE_VERSION = 9
 # DAOStarFinder shape cuts. v1-v4 used sharpness 0.1-1.2, roundness +-0.8, which rejects the soft, elongated off-axis
 # PSFs of the defocused configurations (FWHM 2.6-3.5 px): V<5 clear-sky completeness 0.67-0.84 there, 0.53-0.72 at
 # alt 20-30 deg. These cuts give 0.90-1.00 in every configuration for +0.005-0.014 chance matches (2026-10-10 test).
@@ -344,9 +351,17 @@ class Reducer:
         )  # drop diffuse glare/nebulosity detections
         tr = cKDTree(good[:MATCH_MAX, :2] if len(good) > MATCH_MAX else good[:, :2])
 
-        def matched(pp, fl, tol):
+        # Coarse tree for a unit with no seed (offsets): only the brightest detections, about three per bright
+        # catalogue star. A clear, sharp frame has 9-10 thousand detections, 2.7 of them within 25 px of any
+        # position, so against all of them every trial geometry matches every star and the coarse search cannot tell
+        # them apart (20261214, first night of the re-mounted 9127/0545: 2 of 59 frames solved, at 1.6 px). The
+        # indices are those of `good`, which is sorted brightest first.
+        n_coarse = max(200, 3 * nb)
+        trc = cKDTree(good[:n_coarse, :2]) if offsets and len(good) > n_coarse else tr
+
+        def matched(pp, fl, tol, tree=tr):
             x, y = project(pp, A, Z, fl)
-            d, i = tr.query(np.c_[x, y], distance_upper_bound=tol)
+            d, i = tree.query(np.c_[x, y], distance_upper_bound=tol)
             ok = np.isfinite(d)
             return ok, i, d
 
@@ -386,7 +401,8 @@ class Reducer:
                 else [(p[0], p[1], f0 * k) for k in (0.85, 1.0, 1.15)]
             )
             # every lens so far has k1 = -0.036..-0.041 (7 % of the radius at alt 12 deg): start a new unit from the
-            # running k1 instead of an undistorted model (a 5D re-mount keeps the v6 start, k1 = 0)
+            # running k1 instead of an undistorted model (a unit that has a seed keeps the v6 start, k1 = 0; since
+            # v9 a re-mounted unit has none and starts as a new unit)
             k1_0 = p[6] if offsets else 0.0
             # a calibrated stint (LENS_CAL) keeps its constants and k1 through the coarse search; any other frame
             # starts without them, as before (a new unit must not inherit the previous unit's k2 and tilt)
@@ -411,7 +427,7 @@ class Reducer:
                         if not cal:
                             pp[8:] = 0.0
                         x, y = project(pp, A, Z, fl)
-                        dd, _ = tr.query(np.c_[x, y], distance_upper_bound=25)
+                        dd, _ = trc.query(np.c_[x, y], distance_upper_bound=25)
                         n = np.isfinite(dd).sum()
                         if n > best[0]:
                             best = (n, pp, fl)
@@ -432,7 +448,10 @@ class Reducer:
                 (3.0, [0, 1, 2, 3, 4, 5, 6]),
             ]  # free plate scale + k1 at the end so an inherited solution can re-converge
         for tol, free in tols:
-            ok, i, d = matched(p, flip, tol)
+            # the wide stages of a bootstrap match the bright detections only (chance matches, as above)
+            ok, i, d = matched(
+                p, flip, tol, trc if mode == "bootstrap" and tol > 6.0 else tr
+            )
             if ok.sum() < 8:
                 break
             X, Y = good[i[ok], 0], good[i[ok], 1]
@@ -1111,13 +1130,23 @@ def load_solution(day_obs):
     return load_solutions(day_obs)[0]
 
 
-def load_solutions(day_obs, units_by_night=None):
+def load_solutions(day_obs, units_by_night=None, mountings=None):
     """(default seed, {body/lens: seed}) -- each unit seen tonight is seeded from the nearest solved night of the SAME
-    body + lens (any focal-length tag; the plate-scale scan absorbs the zoom).
+    body + lens in the SAME mounting (any focal-length tag; the plate-scale scan absorbs the zoom).
+
+    The same body + lens put back on the mount after another unit sits differently, so a solution from its earlier
+    mounting is not a seed: 9127/0545 on 20261214, seeded from 20231117, failed every frame of a clear night (centre
+    14 px off, another tilt axis, plate scale 865 against 790-824 px/rad). Such a unit gets no seed, and is solved as a
+    new unit is: bootstrapped frame by frame, then seeded from its best frame (run_night). The default seed is never a
+    solution of a unit seen tonight in another mounting (the reducer would take it for that unit's seed); with no
+    seed of tonight's mountings it is the nearest night of any other unit, else the bootstrap.
 
     Solutions written before v4 carry no unit tag; their unit is the one seen on that night (single-unit nights only).
+    mountings: allsky_units.mounting_keys(). Where the mounting of either night is not known (no unit history), the
+    body + lens match alone decides, as before v9.
     """
     units_by_night = _night_units() if units_by_night is None else units_by_night
+    mountings = mounting_keys() if mountings is None else mountings
     sols = (
         sorted((OUT / "calib" / "astrometry").glob("*.json"))
         if (OUT / "calib" / "astrometry").exists()
@@ -1125,25 +1154,53 @@ def load_solutions(day_obs, units_by_night=None):
     )
     by_dist = sorted(sols, key=lambda f: abs(int(f.stem) - day_obs))
     tonight = {optics(u) for u in units_by_night.get(day_obs, [])}
-    unit_sols, default = {}, None
+    mount = {o: mounting_of(day_obs, o, mountings) for o in tonight}
+
+    def same_mounting(night, o):
+        m = mounting_of(night, o, mountings)
+        return mount.get(o) is None or m is None or m == mount[o]
+
+    unit_sols, default, other = {}, None, None
     for f in by_dist:
         if default is not None and all(u in unit_sols for u in tonight):
             break
+        night = int(f.stem)
+        seen = units_by_night.get(night, [])
+        if (
+            tonight
+            and seen
+            and (default is not None or other is not None)
+            and not any(
+                optics(u) in tonight
+                and optics(u) not in unit_sols
+                and same_mounting(night, optics(u))
+                for u in seen
+            )
+        ):
+            continue  # no seed left to take from this night: do not open it (a re-mounted unit scans every night)
         try:
             s = json.load(open(f))
         except Exception:
             continue  # another task may be mid-write
         u = s.get("unit")
         if u is None:
-            seen = units_by_night.get(int(f.stem), [])
             u = seen[0] if len(seen) == 1 else None
         s["unit"] = u
-        if default is None and (not tonight or optics(u) in tonight):
+        o = optics(u)
+        if not tonight:
             default = s
-        if optics(u) in tonight and optics(u) not in unit_sols:
-            unit_sols[optics(u)] = s
+            continue
+        if o not in tonight:
+            other = s if other is None and u is not None else other
+            continue
+        if not same_mounting(night, o):
+            continue
+        if default is None:
+            default = s
+        if o not in unit_sols:
+            unit_sols[o] = s
     if default is None:
-        default = json.load(open(EPOCH_SOL))
+        default = other if other is not None else json.load(open(EPOCH_SOL))
     return default, unit_sols
 
 

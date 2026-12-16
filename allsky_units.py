@@ -70,12 +70,14 @@ def optics(unit):
     return unit.rsplit("/", 1)[0] if unit and unit.count("/") == 2 else unit
 
 
-def stint_keys():
+def stint_keys(breaks=True):
     """{(day_obs, body/lens): '<body/lens>@<first day_obs>'} -- the contiguous service stint each night belongs to.
 
     The same body + lens came back after other units several times (8323/0552: 2022-05, 2023-11, 2026-10), each time
     re-mounted and refocused, so a stint is the unit of constant geometry and focus. A swap night is in two stints.
-    BREAKS adds stints for refocus visits that kept the same body + lens.
+    BREAKS adds stints for refocus visits that kept the same body + lens. With breaks=False they are ignored and the
+    key is the mounting: the contiguous run of nights the body + lens stayed on the mount (a refocus keeps the
+    geometry, so astrometric seeds are matched on the mounting: mounting_of).
     """
     path = ALLSKY_OUT / "index" / "unit_nights.parquet"
     if not path.exists():
@@ -88,7 +90,9 @@ def stint_keys():
         ]
         for o in dict.fromkeys(seen):
             if o != cur or (
-                int(r.day_obs) in BREAKS.get(o, ()) and start != int(r.day_obs)
+                breaks
+                and int(r.day_obs) in BREAKS.get(o, ())
+                and start != int(r.day_obs)
             ):
                 cur, start = o, int(r.day_obs)
             out[(int(r.day_obs), o)] = f"{o}@{start}"
@@ -114,3 +118,25 @@ def stint_of(day_obs, opt, keys=None):
     ]
     starts += [b for b in BREAKS.get(opt, ()) if b <= day_obs]
     return f"{opt}@{max(starts)}" if starts else None
+
+
+def mounting_keys():
+    """stint_keys() without BREAKS: {(day_obs, body/lens): '<body/lens>@<first day_obs of the mounting>'}."""
+    return stint_keys(breaks=False)
+
+
+def mounting_of(day_obs, opt, keys=None):
+    """Mounting ('<body/lens>@<first day_obs>') of a body/lens on a night, or None when it is not known.
+
+    A mounting is the contiguous run of nights a body + lens stayed on the mount. The centre, roll and tilt of the
+    astrometric solution belong to it: the same body + lens put back later sits differently (9127/0545 in 2023 and on
+    2026-12-14: centre 14 px apart, a different tilt axis), so a night solution seeds only nights of its own mounting
+    (allsky_reduce.load_solutions). keys: mounting_keys(). A night that unit_nights.parquet does not have yet (the
+    night in progress) takes the mounting of the latest earlier night of that body/lens, as stint_of does.
+    """
+    keys = mounting_keys() if keys is None else keys
+    day_obs = int(day_obs)
+    if (day_obs, opt) in keys:
+        return keys[(day_obs, opt)]
+    prev = [(d, s) for (d, o), s in keys.items() if o == opt and d <= day_obs]
+    return max(prev)[1] if prev else None
